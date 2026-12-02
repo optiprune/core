@@ -70,10 +70,25 @@ function sanitizeEntries(entries: unknown): Record<string, CacheEntry> {
   for (const [file, value] of Object.entries(entries)) {
     if (!value || typeof value !== "object") continue;
     const entry = value as Partial<CacheEntry>;
-    if (typeof entry.hash !== "string" || !entry.moduleRecord) continue;
+    const moduleRecord = entry.moduleRecord as Partial<ModuleRecord> | undefined;
+    if (
+      typeof entry.hash !== "string" ||
+      !moduleRecord ||
+      typeof moduleRecord.id !== "string" ||
+      typeof moduleRecord.sourceText !== "string" ||
+      !Array.isArray(moduleRecord.exports) ||
+      !Array.isArray(moduleRecord.edges) ||
+      !Array.isArray(moduleRecord.parseDiagnostics) ||
+      !Array.isArray(moduleRecord.scannedDirectories) ||
+      !Array.isArray(moduleRecord.dynamicImportCandidates) ||
+      (moduleRecord.parseStatus !== "parsed" &&
+        moduleRecord.parseStatus !== "recovered" &&
+        moduleRecord.parseStatus !== "fallback")
+    )
+      continue;
     sanitized[file] = {
       hash: entry.hash,
-      moduleRecord: entry.moduleRecord,
+      moduleRecord: moduleRecord as ModuleRecord,
       timestamp: typeof entry.timestamp === "number" ? entry.timestamp : Date.now(),
       ...(Array.isArray(entry.findings) && { findings: entry.findings }),
     };
@@ -124,20 +139,25 @@ export function loadCache(rootDir: string): AnalysisCache {
 }
 
 export function saveCache(rootDir: string, cache: AnalysisCache): void {
+  let temporaryPath: string | undefined;
   try {
     const dirPath = path.join(rootDir, CACHE_DIR);
     fs.mkdirSync(dirPath, { recursive: true });
     const targetPath = path.join(dirPath, CACHE_FILE);
-    const temporaryPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    temporaryPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temporaryPath, JSON.stringify(cache));
+    if (process.platform === "win32" && fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
     fs.renameSync(temporaryPath, targetPath);
-    try {
-      fs.unlinkSync(temporaryPath);
-    } catch {
-      // The rename already committed the cache; cleanup is best-effort.
-    }
   } catch {
     // Cache writes are best-effort and must never fail an analysis.
+  } finally {
+    if (temporaryPath) {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch {
+        // Cleanup is best-effort after a successful rename or failed write.
+      }
+    }
   }
 }
 

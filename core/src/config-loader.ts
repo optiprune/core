@@ -371,6 +371,8 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
       typeof userConfig.maxWorkers === "number" && Number.isFinite(userConfig.maxWorkers)
         ? Math.max(0, Math.floor(userConfig.maxWorkers))
         : base.maxWorkers,
+    cacheFrom: userConfig.cacheFrom ?? base.cacheFrom,
+    cacheTo: userConfig.cacheTo ?? base.cacheTo,
     ...(userConfig.failOn !== undefined && { failOn: userConfig.failOn }),
     ...(userConfig.reportUnusedExports !== undefined && {
       reportUnusedExports: userConfig.reportUnusedExports,

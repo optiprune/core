@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
+import crypto from "node:crypto";
 import path from "pathe";
 import { fileURLToPath } from "node:url";
 import { walkAst } from "./parser.js";
@@ -389,14 +390,6 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
 
   const pluginEngine = new PluginEngine();
   const pluginFindings = await pluginEngine.run(earlyContext);
-  const cacheSignature = getAnalysisCacheSignature(
-    resolvedOptions,
-    pluginEngine.getEnabledPluginVersions(),
-  );
-  if (!resolvedOptions.stopNewCacheOnUpdate && cache.signature !== cacheSignature) {
-    cache = { ...cache, signature: cacheSignature, entries: {} };
-  }
-  newCache.signature = cacheSignature;
   // Package-manager and framework plugins can contribute workspace patterns
   // during their early configuration pass. Build topology only after those
   // declarations have been applied so no workspace metadata is discarded.
@@ -418,6 +411,24 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   // config without leaking its relative paths into sibling packages.
   if (hasMonorepo) {
     await applyWorkspacePackageConfigs(resolvedOptions);
+  }
+
+  // Compute the cache contract only after plugins and workspace configuration
+  // have contributed their final analysis options.
+  const cacheSignature = getAnalysisCacheSignature(
+    resolvedOptions,
+    pluginEngine.getEnabledPluginVersions(),
+  );
+  const cacheCompatible = cache.signature === cacheSignature;
+  if (!cacheCompatible && !resolvedOptions.stopNewCacheOnUpdate) {
+    cache = { ...cache, signature: cacheSignature, entries: {} };
+  }
+  // Do not relabel entries from an incompatible contract as compatible merely
+  // because the caller explicitly requested reuse of the old cache.
+  if (!cacheCompatible && resolvedOptions.stopNewCacheOnUpdate) {
+    if (cache.signature !== undefined) newCache.signature = cache.signature;
+  } else {
+    newCache.signature = cacheSignature;
   }
 
   // Preload reverse source mappings for the project root and every workspace
@@ -505,7 +516,7 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   }
   let parsedWorkers: Map<string, ModuleRecord>;
   try {
-    parsedWorkers = await parseModulesInWorkers(uncachedTasks);
+    parsedWorkers = await parseModulesInWorkers(uncachedTasks, resolvedOptions.maxWorkers);
   } catch {
     parsedWorkers = await parseModulesSynchronously(uncachedTasks);
   }
@@ -1422,17 +1433,29 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
 
   // Support external cache-to path
   if (resolvedOptions.cacheTo) {
+    let temporaryPath: string | undefined;
     try {
       const dir = path.dirname(resolvedOptions.cacheTo);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      const temporaryPath = `${resolvedOptions.cacheTo}.${process.pid}.${Date.now()}.tmp`;
+      temporaryPath = `${resolvedOptions.cacheTo}.${process.pid}.${crypto.randomUUID()}.tmp`;
       fs.writeFileSync(temporaryPath, JSON.stringify(newCache, null, 2));
+      if (process.platform === "win32" && fs.existsSync(resolvedOptions.cacheTo)) {
+        fs.unlinkSync(resolvedOptions.cacheTo);
+      }
       fs.renameSync(temporaryPath, resolvedOptions.cacheTo);
     } catch (error) {
       if (resolvedOptions.verbose) {
         console.error(
           `[Cache] Could not write cacheTo '${resolvedOptions.cacheTo}': ${String(error)}`,
         );
+      }
+    } finally {
+      if (temporaryPath) {
+        try {
+          fs.unlinkSync(temporaryPath);
+        } catch {
+          // Cleanup is best-effort after a successful rename or failed write.
+        }
       }
     }
   }

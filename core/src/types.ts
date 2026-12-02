@@ -351,6 +351,8 @@ export interface Config {
   stopNewCacheOnUpdate?: boolean;
   /** Maximum parser workers; defaults to a conservative adaptive limit. */
   maxWorkers?: number;
+  cacheFrom?: string;
+  cacheTo?: string;
   layers?: {
     smtTimeoutMs?: number;
     isolateMemoryLimitMb?: number;
