@@ -3,7 +3,7 @@ import { transform } from "esbuild";
 import type { AnalysisContext, Finding, ConcolicVerificationResult } from "./types.js";
 import { performance } from "node:perf_hooks";
 import path from "pathe";
-import { resolveConcreteSpecifier } from "./graph.js";
+import { calculateComponentReachability, resolveConcreteSpecifier } from "./graph.js";
 
 /**
  * Layer 4: Proof Asserter Engine
@@ -66,6 +66,11 @@ export async function analyzeLayer4(context: AnalysisContext): Promise<Finding[]
       });
     }
   }
+
+  // Layer 4 can remove static dynamic-pattern siblings from maybeReachable
+  // after the initial graph/component calculation. Refresh the component
+  // summaries so unreachable-file reporting observes those concrete results.
+  calculateComponentReachability(context.components, context.reachable, context.maybeReachable);
 
   return findings;
 }
@@ -1053,13 +1058,16 @@ function resolveAndMarkTarget(
     // important when the graph could not infer a candidate from the symbolic
     // pattern alone (for example, when `suffix` is assigned at runtime).
     const sourceModule = context.modules.get(sourceFile);
-    const dynamicEdge = sourceModule?.edges.find(
-      (edge) =>
-        (edge.kind === "dynamic-pattern" || edge.kind === "unknown-dynamic") &&
-        (!candidate ||
-          (edge.location?.start.line === candidate.line &&
-            edge.location?.start.column === candidate.column)),
+    const dynamicEdges = sourceModule?.edges.filter(
+      (edge) => edge.kind === "dynamic-pattern" || edge.kind === "unknown-dynamic",
     );
+    const dynamicEdge = candidate
+      ? (dynamicEdges?.find(
+          (edge) =>
+            edge.location?.start.line === candidate.line &&
+            edge.location?.start.column === candidate.column,
+        ) ?? dynamicEdges?.find((edge) => edge.location?.start.line === candidate.line))
+      : dynamicEdges?.[0];
     if (dynamicEdge) {
       dynamicEdge.resolution = "resolved";
       dynamicEdge.runtimeTargets ??= [];

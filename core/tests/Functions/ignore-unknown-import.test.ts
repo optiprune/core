@@ -12,8 +12,8 @@ describe("ignoreUnknownImport", () => {
       "..",
       "fixtures",
       "layers",
-      "dynamic-scan",
-      "dynamic-scan-test",
+      "opaque-dynamic-import",
+      "opaque-dynamic-import-test",
     );
     const report = await analyze({
       rootDir,

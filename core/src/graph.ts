@@ -659,7 +659,7 @@ export function calculateReachability(
       // The `isTypeOnly` flag is preserved on the edge for later analysis.
       // If a module has a parse error, we treat its edges as "maybe" because the AST might be incomplete.
       const edgeIsMaybe =
-        (edge.kind === "dynamic-pattern" && edge.resolution !== "resolved") || module.hasParseError;
+        (edge.kind === "dynamic-pattern" && !edge.runtimeTargets) || module.hasParseError;
       const childCertainty: ReachabilityCertainty =
         current.certainty === "maybe" || edgeIsMaybe ? "maybe" : "exact";
       for (const target of edgeTargets(edge)) {
