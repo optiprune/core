@@ -483,6 +483,9 @@ export function edgeTargets(edge: DependencyEdge): string[] {
   if (edge.target) {
     return [edge.target];
   }
+  if (edge.resolution === "resolved" && edge.runtimeTargets) {
+    return edge.runtimeTargets;
+  }
   return edge.dynamicPattern?.candidates ?? [];
 }
 
@@ -655,7 +658,8 @@ export function calculateReachability(
       // Type-only imports DO contribute to file reachability, but not necessarily runtime usage
       // The `isTypeOnly` flag is preserved on the edge for later analysis.
       // If a module has a parse error, we treat its edges as "maybe" because the AST might be incomplete.
-      const edgeIsMaybe = edge.kind === "dynamic-pattern" || module.hasParseError;
+      const edgeIsMaybe =
+        (edge.kind === "dynamic-pattern" && edge.resolution !== "resolved") || module.hasParseError;
       const childCertainty: ReachabilityCertainty =
         current.certainty === "maybe" || edgeIsMaybe ? "maybe" : "exact";
       for (const target of edgeTargets(edge)) {

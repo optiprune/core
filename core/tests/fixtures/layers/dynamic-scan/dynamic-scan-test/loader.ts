@@ -7,5 +7,5 @@ const files = fs.readdirSync(pluginsDir);
 
 files.forEach(file => {
     // Dynamischer Import
-    import(`./plugins/${file}`);
+    import(file);
 });

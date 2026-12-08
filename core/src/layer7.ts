@@ -212,6 +212,9 @@ async function analyzeDynamicSpecifiers(
   context: AnalysisContext,
 ): Promise<ResolvedDynamicImport[]> {
   const results: ResolvedDynamicImport[] = [];
+  if (context.options.ignoreUnknownImport) {
+    return results;
+  }
   const allFiles = new Set(context.modules.keys());
   const directoryIndex = new Map<string, string[]>();
   for (const file of allFiles) {
@@ -232,7 +235,12 @@ async function analyzeDynamicSpecifiers(
 
   for (const module of context.modules.values()) {
     for (const edge of module.edges) {
-      if (edge.kind === "dynamic-pattern" && edge.dynamicPattern) {
+      if (
+        edge.kind === "dynamic-pattern" &&
+        edge.dynamicPattern &&
+        edge.resolution !== "resolved" &&
+        !edge.runtimeTargets
+      ) {
         const { prefix, suffix } = edge.dynamicPattern;
 
         // Reuse graph resolver semantics, including extension aliases and

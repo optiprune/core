@@ -80,6 +80,8 @@ export interface DependencyEdge {
   /** Local bindings in the same order as importedNames (e.g. `x as y` -> `y`). */
   importedLocals?: string[];
   dynamicPattern?: DynamicPattern;
+  /** Concrete files observed by Layer 4 for a dynamic import edge. */
+  runtimeTargets?: string[];
   dynamicExpression?: string | undefined;
   resolution: "resolved" | "unresolved" | "external" | "unknown";
   isTypeOnly?: boolean;

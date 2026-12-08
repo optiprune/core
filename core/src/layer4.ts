@@ -1062,6 +1062,10 @@ function resolveAndMarkTarget(
     );
     if (dynamicEdge) {
       dynamicEdge.resolution = "resolved";
+      dynamicEdge.runtimeTargets ??= [];
+      if (!dynamicEdge.runtimeTargets.includes(targetModule.id)) {
+        dynamicEdge.runtimeTargets.push(targetModule.id);
+      }
       // A runtime observation is stronger than the pre-Layer-4 glob estimate.
       // Do not leave sibling candidates maybe-reachable after resolving one
       // concrete import; that suppresses genuine unreachable-file findings.
