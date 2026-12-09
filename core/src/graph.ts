@@ -483,31 +483,35 @@ export function edgeTargets(edge: DependencyEdge): string[] {
   if (edge.target) {
     return [edge.target];
   }
+  if (edge.resolution === "resolved" && edge.runtimeTargets) {
+    return edge.runtimeTargets;
+  }
   return edge.dynamicPattern?.candidates ?? [];
 }
 
-function adjacencyFor(modules: Map<string, ModuleRecord>, moduleId: string): string[] {
-  const module = modules.get(moduleId);
-  if (!module) {
-    return [];
-  }
-  return module.edges.flatMap(edgeTargets).filter((target) => modules.has(target));
+interface AdjacencyIndex {
+  forward: Map<string, string[]>;
+  reverse: Map<string, string[]>;
 }
 
-function reverseAdjacency(modules: Map<string, ModuleRecord>): Map<string, string[]> {
+function buildAdjacencyIndex(modules: Map<string, ModuleRecord>): AdjacencyIndex {
+  const forward = new Map<string, string[]>();
   const reverse = new Map<string, string[]>();
   for (const moduleId of modules.keys()) {
+    forward.set(moduleId, []);
     reverse.set(moduleId, []);
   }
   for (const module of modules.values()) {
-    for (const target of module.edges.flatMap(edgeTargets)) {
+    const targets = module.edges.flatMap(edgeTargets).filter((target) => modules.has(target));
+    forward.set(module.id, targets);
+    for (const target of targets) {
       const reverseTargets = reverse.get(target);
       if (reverseTargets) {
         reverseTargets.push(module.id);
       }
     }
   }
-  return reverse;
+  return { forward, reverse };
 }
 
 /** Kosaraju with explicit stacks avoids stack overflows on deep graphs and cycles. */
@@ -516,6 +520,7 @@ export function stronglyConnectedComponents(
 ): StronglyConnectedComponent[] {
   const visited = new Set<string>();
   const finishOrder: string[] = [];
+  const adjacency = buildAdjacencyIndex(modules);
 
   for (const root of modules.keys()) {
     if (visited.has(root)) {
@@ -523,7 +528,11 @@ export function stronglyConnectedComponents(
     }
     const stack: Array<{ moduleId: string; nextIndex: number; neighbors: string[] }> = [];
     visited.add(root);
-    stack.push({ moduleId: root, nextIndex: 0, neighbors: adjacencyFor(modules, root) });
+    stack.push({
+      moduleId: root,
+      nextIndex: 0,
+      neighbors: adjacency.forward.get(root) ?? [],
+    });
 
     while (stack.length > 0) {
       const frame = stack[stack.length - 1];
@@ -538,7 +547,7 @@ export function stronglyConnectedComponents(
           stack.push({
             moduleId: neighbor,
             nextIndex: 0,
-            neighbors: adjacencyFor(modules, neighbor),
+            neighbors: adjacency.forward.get(neighbor) ?? [],
           });
         }
       } else {
@@ -548,7 +557,6 @@ export function stronglyConnectedComponents(
     }
   }
 
-  const reverse = reverseAdjacency(modules);
   const assigned = new Set<string>();
   const components: StronglyConnectedComponent[] = [];
 
@@ -566,7 +574,7 @@ export function stronglyConnectedComponents(
         continue;
       }
       members.push(current);
-      for (const neighbor of reverse.get(current) ?? []) {
+      for (const neighbor of adjacency.reverse.get(current) ?? []) {
         if (!assigned.has(neighbor)) {
           assigned.add(neighbor);
           stack.push(neighbor);
@@ -575,7 +583,8 @@ export function stronglyConnectedComponents(
     }
     members.sort((left, right) => left.localeCompare(right));
     const selfLoop =
-      members.length === 1 && adjacencyFor(modules, members[0] ?? "").includes(members[0] ?? "");
+      members.length === 1 &&
+      (adjacency.forward.get(members[0] ?? "") ?? []).includes(members[0] ?? "");
     components.push({
       id: components.length,
       modules: members,
@@ -649,7 +658,8 @@ export function calculateReachability(
       // Type-only imports DO contribute to file reachability, but not necessarily runtime usage
       // The `isTypeOnly` flag is preserved on the edge for later analysis.
       // If a module has a parse error, we treat its edges as "maybe" because the AST might be incomplete.
-      const edgeIsMaybe = edge.kind === "dynamic-pattern" || module.hasParseError;
+      const edgeIsMaybe =
+        (edge.kind === "dynamic-pattern" && !edge.runtimeTargets) || module.hasParseError;
       const childCertainty: ReachabilityCertainty =
         current.certainty === "maybe" || edgeIsMaybe ? "maybe" : "exact";
       for (const target of edgeTargets(edge)) {

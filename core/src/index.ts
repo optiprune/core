@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
+import crypto from "node:crypto";
 import path from "pathe";
 import { fileURLToPath } from "node:url";
 import { walkAst } from "./parser.js";
@@ -31,6 +32,7 @@ import {
   parseCacheContent,
   saveCache,
   getFileHash,
+  getAnalysisCacheSignature,
   isCacheValid,
   AnalysisCache,
 } from "./cache.js";
@@ -312,15 +314,40 @@ export function propagatePluginReachability(
   calculateComponentReachability(context.components, context.reachable, context.maybeReachable);
 }
 
+async function readSourceFilesBounded(
+  files: string[],
+  concurrency = 16,
+): Promise<Map<string, string>> {
+  const sourceTexts = new Map<string, string>();
+  let cursor = 0;
+  const workerCount = Math.min(files.length, Math.max(1, Math.floor(concurrency)));
+  const readNext = async (): Promise<void> => {
+    while (cursor < files.length) {
+      const file = files[cursor++];
+      if (!file) continue;
+      let rawText: string;
+      try {
+        rawText = await fsp.readFile(file, "utf8");
+      } catch (e: any) {
+        if (e.code === "ENOENT") continue;
+        throw e;
+      }
+      sourceTexts.set(file, rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText);
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => readNext()));
+  return sourceTexts;
+}
+
 export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport> {
   const resolvedOptions = await resolveOptions(options);
 
   // Load only the traditional per-file AST cache. Reports are always rebuilt so
   // plugin, graph, and configuration changes cannot return stale analysis.
   let cache: AnalysisCache;
-  if ((options as any).cacheFrom && fs.existsSync((options as any).cacheFrom)) {
+  if (resolvedOptions.cacheFrom && fs.existsSync(resolvedOptions.cacheFrom)) {
     try {
-      cache = parseCacheContent(fs.readFileSync((options as any).cacheFrom, "utf-8"));
+      cache = parseCacheContent(fs.readFileSync(resolvedOptions.cacheFrom, "utf-8"));
     } catch {
       cache = loadCache(resolvedOptions.rootDir);
     }
@@ -384,6 +411,24 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   // config without leaking its relative paths into sibling packages.
   if (hasMonorepo) {
     await applyWorkspacePackageConfigs(resolvedOptions);
+  }
+
+  // Compute the cache contract only after plugins and workspace configuration
+  // have contributed their final analysis options.
+  const cacheSignature = getAnalysisCacheSignature(
+    resolvedOptions,
+    pluginEngine.getEnabledPluginVersions(),
+  );
+  const cacheCompatible = cache.signature === cacheSignature;
+  if (!cacheCompatible && !resolvedOptions.stopNewCacheOnUpdate) {
+    cache = { ...cache, signature: cacheSignature, entries: {} };
+  }
+  // Do not relabel entries from an incompatible contract as compatible merely
+  // because the caller explicitly requested reuse of the old cache.
+  if (!cacheCompatible && resolvedOptions.stopNewCacheOnUpdate) {
+    if (cache.signature !== undefined) newCache.signature = cache.signature;
+  } else {
+    newCache.signature = cacheSignature;
   }
 
   // Preload reverse source mappings for the project root and every workspace
@@ -451,22 +496,16 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   let filesRecovered = 0;
   let filesFallback = 0;
   let hasFrameworkNodes = false;
-  const sourceTexts = new Map<string, string>();
+  const sourceTexts = await readSourceFilesBounded(allSourceFiles);
   const uncachedTasks: Array<{ file: string; sourceText: string }> = [];
   const uncachedHashes = new Map<string, string>();
 
   // Read files once, reuse valid ASTs immediately, and send only cache misses
-  // to the bounded parser worker pool.
+  // to the bounded parser worker pool. The read map is populated concurrently,
+  // while all later loops retain the deterministic discovered-file ordering.
   for (const file of allSourceFiles) {
-    let rawText: string;
-    try {
-      rawText = await fsp.readFile(file, "utf8");
-    } catch (e: any) {
-      if (e.code === "ENOENT") continue;
-      throw e;
-    }
-    const sourceText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
-    sourceTexts.set(file, sourceText);
+    const sourceText = sourceTexts.get(file);
+    if (sourceText === undefined) continue;
     const cached = cache.entries[file];
     if (cached && isCacheValid(cached, sourceText)) {
       newCache.entries[file] = cached;
@@ -477,7 +516,7 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   }
   let parsedWorkers: Map<string, ModuleRecord>;
   try {
-    parsedWorkers = await parseModulesInWorkers(uncachedTasks);
+    parsedWorkers = await parseModulesInWorkers(uncachedTasks, resolvedOptions.maxWorkers);
   } catch {
     parsedWorkers = await parseModulesSynchronously(uncachedTasks);
   }
@@ -1371,13 +1410,19 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
     const normalized = absolute.replace(/\\/g, "/");
     return process.platform === "win32" ? normalized.toLowerCase() : normalized;
   };
+  const findingsByFile = new Map<string, Finding[]>();
+  for (const finding of report.findings) {
+    if (!finding.file) continue;
+    const key = canonicalFilePath(finding.file);
+    const grouped = findingsByFile.get(key) ?? [];
+    grouped.push(finding);
+    findingsByFile.set(key, grouped);
+  }
   newCache.fileStats = Object.fromEntries(
     [...sourceTexts.keys()].map((file) => [
       file,
       {
-        findings: report.findings.filter(
-          (finding) => canonicalFilePath(finding.file) === canonicalFilePath(file),
-        ),
+        findings: findingsByFile.get(canonicalFilePath(file)) ?? [],
       },
     ]),
   );
@@ -1387,12 +1432,32 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   saveCache(resolvedOptions.rootDir, newCache);
 
   // Support external cache-to path
-  if ((options as any).cacheTo) {
+  if (resolvedOptions.cacheTo) {
+    let temporaryPath: string | undefined;
     try {
-      const dir = path.dirname((options as any).cacheTo);
+      const dir = path.dirname(resolvedOptions.cacheTo);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync((options as any).cacheTo, JSON.stringify(newCache, null, 2));
-    } catch (e) {}
+      temporaryPath = `${resolvedOptions.cacheTo}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(temporaryPath, JSON.stringify(newCache, null, 2));
+      if (process.platform === "win32" && fs.existsSync(resolvedOptions.cacheTo)) {
+        fs.unlinkSync(resolvedOptions.cacheTo);
+      }
+      fs.renameSync(temporaryPath, resolvedOptions.cacheTo);
+    } catch (error) {
+      if (resolvedOptions.verbose) {
+        console.error(
+          `[Cache] Could not write cacheTo '${resolvedOptions.cacheTo}': ${String(error)}`,
+        );
+      }
+    } finally {
+      if (temporaryPath) {
+        try {
+          fs.unlinkSync(temporaryPath);
+        } catch {
+          // Cleanup is best-effort after a successful rename or failed write.
+        }
+      }
+    }
   }
 
   return report;

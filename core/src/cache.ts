@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "pathe";
 import crypto from "node:crypto";
-import type { ModuleRecord } from "./types.js";
+import type { ModuleRecord, ResolvedOptions } from "./types.js";
 
 export const CACHE_VERSION = "3.0";
 
@@ -16,6 +16,8 @@ export interface CacheEntry {
 /** Persistent cache of parsed module records only. Analysis results are never cached. */
 export interface AnalysisCache {
   version: string;
+  /** Fingerprint of parser/core/plugin/options semantics used to build entries. */
+  signature?: string;
   entries: Record<string, CacheEntry>;
   /** Optional compatibility metadata consumed by the language-server integration. */
   report?: unknown;
@@ -30,16 +32,63 @@ export function getFileHash(content: string): string {
   return crypto.createHash("sha256").update(content).digest("hex");
 }
 
+export function getAnalysisCacheSignature(
+  options: Pick<
+    ResolvedOptions,
+    | "extensions"
+    | "ignore"
+    | "ignoreTests"
+    | "ignoreUnknownImport"
+    | "production"
+    | "entry"
+    | "plugins"
+  >,
+  pluginVersions: Record<string, string>,
+): string {
+  const contract = {
+    cacheContract: CACHE_VERSION,
+    parserContract: "parser-v1",
+    extensions: [...options.extensions].sort(),
+    ignore: [...options.ignore].sort(),
+    ignoreTests: options.ignoreTests,
+    ignoreUnknownImport: options.ignoreUnknownImport,
+    production: options.production,
+    entry: [...options.entry].sort(),
+    plugins: Object.fromEntries(
+      Object.entries(options.plugins).sort(([left], [right]) => left.localeCompare(right)),
+    ),
+    pluginVersions: Object.fromEntries(
+      Object.entries(pluginVersions).sort(([left], [right]) => left.localeCompare(right)),
+    ),
+  };
+  return getFileHash(JSON.stringify(contract));
+}
+
 function sanitizeEntries(entries: unknown): Record<string, CacheEntry> {
   if (!entries || typeof entries !== "object" || Array.isArray(entries)) return {};
   const sanitized: Record<string, CacheEntry> = {};
   for (const [file, value] of Object.entries(entries)) {
     if (!value || typeof value !== "object") continue;
     const entry = value as Partial<CacheEntry>;
-    if (typeof entry.hash !== "string" || !entry.moduleRecord) continue;
+    const moduleRecord = entry.moduleRecord as Partial<ModuleRecord> | undefined;
+    if (
+      typeof entry.hash !== "string" ||
+      !moduleRecord ||
+      typeof moduleRecord.id !== "string" ||
+      typeof moduleRecord.sourceText !== "string" ||
+      !Array.isArray(moduleRecord.exports) ||
+      !Array.isArray(moduleRecord.edges) ||
+      !Array.isArray(moduleRecord.parseDiagnostics) ||
+      !Array.isArray(moduleRecord.scannedDirectories) ||
+      !Array.isArray(moduleRecord.dynamicImportCandidates) ||
+      (moduleRecord.parseStatus !== "parsed" &&
+        moduleRecord.parseStatus !== "recovered" &&
+        moduleRecord.parseStatus !== "fallback")
+    )
+      continue;
     sanitized[file] = {
       hash: entry.hash,
-      moduleRecord: entry.moduleRecord,
+      moduleRecord: moduleRecord as ModuleRecord,
       timestamp: typeof entry.timestamp === "number" ? entry.timestamp : Date.now(),
       ...(Array.isArray(entry.findings) && { findings: entry.findings }),
     };
@@ -60,6 +109,7 @@ export function parseCacheContent(raw: string): AnalysisCache {
     ) {
       return {
         version: typeof parsed.version === "string" ? parsed.version : CACHE_VERSION,
+        ...(typeof parsed.signature === "string" && { signature: parsed.signature }),
         entries: sanitizeEntries(parsed.entries),
         ...(parsed.report !== undefined && { report: parsed.report }),
         ...(parsed.fileStats &&
@@ -89,12 +139,25 @@ export function loadCache(rootDir: string): AnalysisCache {
 }
 
 export function saveCache(rootDir: string, cache: AnalysisCache): void {
+  let temporaryPath: string | undefined;
   try {
     const dirPath = path.join(rootDir, CACHE_DIR);
     fs.mkdirSync(dirPath, { recursive: true });
-    fs.writeFileSync(path.join(dirPath, CACHE_FILE), JSON.stringify(cache));
+    const targetPath = path.join(dirPath, CACHE_FILE);
+    temporaryPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    fs.writeFileSync(temporaryPath, JSON.stringify(cache));
+    if (process.platform === "win32" && fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
+    fs.renameSync(temporaryPath, targetPath);
   } catch {
     // Cache writes are best-effort and must never fail an analysis.
+  } finally {
+    if (temporaryPath) {
+      try {
+        fs.unlinkSync(temporaryPath);
+      } catch {
+        // Cleanup is best-effort after a successful rename or failed write.
+      }
+    }
   }
 }
 
