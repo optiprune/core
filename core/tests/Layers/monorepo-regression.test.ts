@@ -324,4 +324,81 @@ describe("nightmare monorepo regressions", () => {
       ),
     ).toBe(false);
   });
+
+  it("resolves root imports from workspace dependency declarations without hiding real missing packages", async () => {
+    const root = await createProject({
+      "package.json": JSON.stringify({
+        name: "@fixture/root",
+        private: true,
+        workspaces: ["packages/*"],
+      }),
+      "packages/tooling/package.json": JSON.stringify({
+        name: "@fixture/tooling",
+        private: true,
+        dependencies: {
+          esbuild: "1.0.0",
+          kleur: "1.0.0",
+        },
+      }),
+      "build.mjs": [
+        'import { build } from "esbuild";',
+        'import { join } from "node:path";',
+        'import path from "node:path";',
+        'import kleur from "kleur";',
+        'import "undeclared-package";',
+        "const wrap = (value) => value;",
+        'const testDir = ".";',
+        'wrap("unrelated.js");',
+        'build({ entryPoints: [join(testDir, "client.js"), join(testDir, "src/", "joined.js"), { in: path.resolve(testDir, "src", "resolved.js") }] });',
+        'build({ entryPoints: { nested: { in: join(testDir, "src", "nested.js") } } });',
+        "kleur;",
+      ].join("\n"),
+      "client.js": "globalThis.client = true;\n",
+      "src/joined.js": "globalThis.joined = true;\n",
+      "src/resolved.js": "globalThis.resolved = true;\n",
+      "src/nested.js": "globalThis.nested = true;\n",
+    });
+
+    const report = await analyze({
+      rootDir: root,
+      layers: { skip3: true, skip4: true },
+    });
+
+    expect(
+      report.findings.some(
+        (finding) =>
+          finding.rule === "missing-dependency" &&
+          finding.evidence?.package === "esbuild" &&
+          finding.file === "package.json",
+      ),
+    ).toBe(false);
+    expect(
+      report.findings.some(
+        (finding) =>
+          finding.rule === "missing-dependency" &&
+          finding.evidence?.package === "kleur" &&
+          finding.file === "package.json",
+      ),
+    ).toBe(false);
+    expect(
+      report.findings.some(
+        (finding) =>
+          finding.rule === "missing-dependency" &&
+          finding.evidence?.package === "undeclared-package",
+      ),
+    ).toBe(true);
+    expect(
+      report.findings.some(
+        (finding) => finding.rule === "unreachable-file" && finding.file.endsWith("client.js"),
+      ),
+    ).toBe(false);
+    for (const entry of ["src/joined.js", "src/resolved.js", "src/nested.js"]) {
+      expect(
+        report.findings.some(
+          (finding) => finding.rule === "unreachable-file" && finding.file.endsWith(entry),
+        ),
+      ).toBe(false);
+    }
+    expect(report.entryPoints).not.toContain("unrelated.js");
+  });
 });

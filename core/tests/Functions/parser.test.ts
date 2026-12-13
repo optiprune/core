@@ -52,4 +52,15 @@ describe("Parser Unit Tests", () => {
       expect.objectContaining({ exportedAs: "Config", isTypeOnly: true }),
     );
   });
+
+  it("preserves static parts of template dynamic imports", () => {
+    const module = parseModule("await import(`./plugins/${name}.js`);", "src/index.ts");
+    expect(module.edges).toContainEqual(
+      expect.objectContaining({
+        kind: "dynamic-pattern",
+        rawSpecifier: "./plugins/${…}.js",
+        dynamicPattern: expect.objectContaining({ prefix: "./plugins/", suffix: ".js" }),
+      }),
+    );
+  });
 });

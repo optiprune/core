@@ -132,7 +132,16 @@ async function analyzeFunctionPaths(
 
 type SsaState = {
   bindings: Map<string, any>;
+  properties: Map<string, any>;
+  functions: Map<string, FunctionSummary>;
+  iterables: Map<string, any[]>;
   versions: Map<string, number>;
+};
+
+type FunctionSummary = {
+  params: string[];
+  body: any;
+  closure: Map<string, any>;
 };
 
 /**
@@ -147,7 +156,13 @@ function cloneSsaState(state: SsaState): SsaState {
   // Bindings are path-local, but symbol versions belong to the whole solver
   // analysis. Sharing the counter prevents sibling clones from generating the
   // same name_version constant in a common Z3 context.
-  return { bindings: new Map(state.bindings), versions: state.versions };
+  return {
+    bindings: new Map(state.bindings),
+    properties: new Map(state.properties),
+    functions: new Map(state.functions),
+    iterables: new Map(state.iterables),
+    versions: state.versions,
+  };
 }
 
 function nextSsaValue(name: string, value: any, z3: any, state: SsaState): any {
@@ -159,7 +174,13 @@ function nextSsaValue(name: string, value: any, z3: any, state: SsaState): any {
 }
 
 function seedSsaState(node: any, z3: any): SsaState {
-  const state: SsaState = { bindings: new Map(), versions: new Map() };
+  const state: SsaState = {
+    bindings: new Map(),
+    properties: new Map(),
+    functions: new Map(),
+    iterables: new Map(),
+    versions: new Map(),
+  };
   for (const param of node.params ?? []) {
     if (param.type === "Identifier") nextSsaValue(param.name, null, z3, state);
   }
@@ -250,6 +271,9 @@ function isSyntacticallyFalse(node: any): boolean {
 
 function invalidateState(state: SsaState, z3: any): void {
   for (const name of state.bindings.keys()) nextSsaValue(name, null, z3, state);
+  state.properties.clear();
+  state.functions.clear();
+  state.iterables.clear();
 }
 
 function isSimpleArithmeticAssignment(operator: string): boolean {
@@ -299,9 +323,49 @@ async function analyzeSsaStatements(
     if (stmt.type === "VariableDeclaration") {
       for (const declaration of stmt.declarations ?? []) {
         if (declaration.id?.type === "Identifier") {
+          if (
+            declaration.init?.type === "ArrowFunctionExpression" ||
+            declaration.init?.type === "FunctionExpression"
+          ) {
+            state.functions.set(
+              declaration.id.name,
+              functionSummary(declaration.init, state.bindings),
+            );
+          }
+          if (declaration.init?.type === "ObjectExpression") {
+            setObjectProperties(declaration.id.name, declaration.init, state, z3);
+          }
+          if (declaration.init?.type === "ArrayExpression") {
+            const elements = declaration.init.elements ?? [];
+            if (
+              elements.every(
+                (element: any) =>
+                  element?.type === "StringLiteral" ||
+                  element?.type === "NumericLiteral" ||
+                  (element?.type === "Literal" &&
+                    (typeof element.value === "string" || typeof element.value === "number")),
+              )
+            ) {
+              state.iterables.set(
+                declaration.id.name,
+                elements.map((element: any) => element.value),
+              );
+            }
+          }
           const value = declaration.init
-            ? encodePredicate(declaration.init, z3, solver, module, state.bindings)
+            ? encodePredicate(
+                declaration.init,
+                z3,
+                solver,
+                module,
+                state.bindings,
+                state.properties,
+                state.functions,
+              )
             : null;
+          if (value && typeof value === "object" && value.body && value.closure) {
+            state.functions.set(declaration.id.name, value as FunctionSummary);
+          }
           nextSsaValue(declaration.id.name, value, z3, state);
         }
       }
@@ -310,7 +374,31 @@ async function analyzeSsaStatements(
     if (stmt.type === "ExpressionStatement" && stmt.expression?.type === "AssignmentExpression") {
       const assignment = stmt.expression;
       if (assignment.left?.type === "Identifier") {
-        const right = encodePredicate(assignment.right, z3, solver, module, state.bindings);
+        clearObjectProperties(assignment.left.name, state);
+        state.functions.delete(assignment.left.name);
+        state.iterables.delete(assignment.left.name);
+        if (
+          assignment.right?.type === "ArrowFunctionExpression" ||
+          assignment.right?.type === "FunctionExpression"
+        ) {
+          state.functions.set(
+            assignment.left.name,
+            functionSummary(assignment.right, state.bindings),
+          );
+        }
+        if (assignment.right?.type === "ObjectExpression") {
+          clearObjectProperties(assignment.left.name, state);
+          setObjectProperties(assignment.left.name, assignment.right, state, z3);
+        }
+        const right = encodePredicate(
+          assignment.right,
+          z3,
+          solver,
+          module,
+          state.bindings,
+          state.properties,
+          state.functions,
+        );
         let value = right;
         if (assignment.operator !== "=") {
           const previous = state.bindings.get(assignment.left.name);
@@ -333,7 +421,30 @@ async function analyzeSsaStatements(
             value = null;
           }
         }
+        if (value && typeof value === "object" && value.body && value.closure) {
+          state.functions.set(assignment.left.name, value as FunctionSummary);
+        }
         nextSsaValue(assignment.left.name, value, z3, state);
+      } else if (assignment.left?.type === "MemberExpression") {
+        const key = flattenMemberExpression(assignment.left);
+        if (key) {
+          const value = encodePredicate(
+            assignment.right,
+            z3,
+            solver,
+            module,
+            state.bindings,
+            state.properties,
+            state.functions,
+          );
+          state.properties.set(
+            key,
+            assignment.right?.type === "ArrowFunctionExpression" ||
+              assignment.right?.type === "FunctionExpression"
+              ? functionSummary(assignment.right, state.bindings)
+              : value,
+          );
+        }
       }
       continue;
     }
@@ -353,7 +464,15 @@ async function analyzeSsaStatements(
     }
     if (stmt.type === "IfStatement") {
       const predicate = asBooleanPredicate(
-        encodePredicate(stmt.test, z3, solver, module, state.bindings),
+        encodePredicate(
+          stmt.test,
+          z3,
+          solver,
+          module,
+          state.bindings,
+          state.properties,
+          state.functions,
+        ),
         z3,
       );
       if (!predicate) {
@@ -562,6 +681,52 @@ async function analyzeSsaIterableLoop(
   context: AnalysisContext,
   state: SsaState,
 ): Promise<void> {
+  const knownElements =
+    node.right?.type === "Identifier"
+      ? state.iterables.get(node.right.name)
+      : node.right?.type === "ArrayExpression" &&
+          (node.right.elements ?? []).every(
+            (element: any) =>
+              element?.type === "StringLiteral" ||
+              element?.type === "NumericLiteral" ||
+              (element?.type === "Literal" &&
+                (typeof element.value === "string" || typeof element.value === "number")),
+          )
+        ? (node.right.elements ?? []).map((element: any) => element.value)
+        : undefined;
+  if (knownElements) {
+    const target = node.left;
+    for (const element of knownElements) {
+      const bodyState = cloneSsaState(state);
+      if (target?.type === "VariableDeclaration") {
+        for (const declaration of target.declarations ?? []) {
+          if (declaration.id?.type === "Identifier") {
+            nextSsaValue(declaration.id.name, encodeLiteral(element, z3), z3, bodyState);
+          }
+        }
+      } else if (target?.type === "Identifier") {
+        nextSsaValue(target.name, encodeLiteral(element, z3), z3, bodyState);
+      }
+      await analyzeSsaBranch(
+        node.body,
+        z3.Bool.val(true),
+        pathConditions,
+        true,
+        z3,
+        solver,
+        module,
+        findings,
+        context,
+        bodyState,
+      );
+    }
+    // The body was analyzed for findings, but this path has no separate
+    // normal-exit state. Do not publish a value from one iteration as the
+    // post-loop value; invalidate all facts that may have been changed.
+    invalidateState(state, z3);
+    return;
+  }
+
   // An iterable may be empty or may execute an arbitrary number of times.
   // Analyze one symbolic body execution and merge it with the zero-iteration
   // path.  This is deliberately conservative: values written in the body
@@ -647,6 +812,41 @@ function mergeSsaStates(
             : null;
     if (selected !== undefined) nextSsaValue(name, selected, z3, state);
   }
+
+  mergeAuxiliaryFacts(state, thenState, elseState, thenReachable, elseReachable);
+}
+
+function mergeAuxiliaryFacts(
+  state: SsaState,
+  thenState: SsaState,
+  elseState: SsaState,
+  thenReachable: boolean,
+  elseReachable: boolean,
+): void {
+  const mergeMap = <T>(
+    target: Map<string, T>,
+    thenMap: Map<string, T>,
+    elseMap: Map<string, T>,
+  ) => {
+    const keys = new Set([...target.keys(), ...thenMap.keys(), ...elseMap.keys()]);
+    for (const key of keys) {
+      const thenValue = thenMap.get(key);
+      const elseValue = elseMap.get(key);
+      const selected = !thenReachable
+        ? elseValue
+        : !elseReachable
+          ? thenValue
+          : thenValue !== undefined && thenValue === elseValue
+            ? thenValue
+            : undefined;
+      if (selected === undefined) target.delete(key);
+      else target.set(key, selected);
+    }
+  };
+
+  mergeMap(state.properties, thenState.properties, elseState.properties);
+  mergeMap(state.functions, thenState.functions, elseState.functions);
+  mergeMap(state.iterables, thenState.iterables, elseState.iterables);
 }
 
 async function analyzeSsaLoop(
@@ -669,7 +869,15 @@ async function analyzeSsaLoop(
     const predicate =
       isDoWhile && iteration === 0
         ? z3.Bool.val(true)
-        : encodePredicate(node.test, z3, solver, module, current.bindings);
+        : encodePredicate(
+            node.test,
+            z3,
+            solver,
+            module,
+            current.bindings,
+            current.properties,
+            current.functions,
+          );
     if (!predicate || typeof predicate === "string" || !z3.isBool(predicate)) return;
     solver.push();
     let loopResult: any;
@@ -1074,6 +1282,9 @@ function encodeLiteral(value: any, z3: any): any {
   if (typeof value === "boolean") {
     return z3.Bool.val(value);
   }
+  if (typeof value === "string") {
+    return z3.String.val(value);
+  }
   return null;
 }
 
@@ -1089,6 +1300,49 @@ function flattenMemberExpression(node: any): string | null {
     if (obj && prop) return `${obj}.${prop}`;
   }
   return null;
+}
+
+function functionSummary(node: any, bindings: Map<string, any>): FunctionSummary {
+  return {
+    params: (node.params ?? [])
+      .filter((param: any) => param?.type === "Identifier")
+      .map((param: any) => param.name),
+    body: node.body,
+    closure: new Map(bindings),
+  };
+}
+
+function clearObjectProperties(name: string, state: SsaState): void {
+  const prefix = `${name}.`;
+  for (const key of state.properties.keys()) {
+    if (key.startsWith(prefix)) state.properties.delete(key);
+  }
+}
+
+function setObjectProperties(name: string, object: any, state: SsaState, z3: any): void {
+  clearObjectProperties(name, state);
+  for (const property of object.properties ?? []) {
+    if ((property?.type !== "ObjectProperty" && property?.type !== "Property") || property.computed)
+      continue;
+    const propertyName =
+      property.key?.type === "Identifier" ? property.key.name : property.key?.value;
+    if (typeof propertyName !== "string") continue;
+    const value = property.value;
+    state.properties.set(
+      `${name}.${propertyName}`,
+      value?.type === "ArrowFunctionExpression" || value?.type === "FunctionExpression"
+        ? functionSummary(value, state.bindings)
+        : encodePredicate(
+            value,
+            z3,
+            undefined,
+            undefined,
+            state.bindings,
+            state.properties,
+            state.functions,
+          ),
+    );
+  }
 }
 
 /**
@@ -1135,12 +1389,15 @@ export function encodePredicate(
   solver?: any,
   module?: ModuleRecord,
   bindings?: Map<string, any>,
+  properties?: Map<string, any>,
+  functions?: Map<string, FunctionSummary>,
+  depth = 0,
 ): any {
   if (!node) return null;
 
   if (node.type === "BinaryExpression") {
-    const left = encodePredicate(node.left, z3, solver, module, bindings);
-    const right = encodePredicate(node.right, z3, solver, module, bindings);
+    const left = encodePredicate(node.left, z3, solver, module, bindings, properties, functions);
+    const right = encodePredicate(node.right, z3, solver, module, bindings, properties, functions);
 
     if (left && right && typeof left !== "string" && typeof right !== "string") {
       try {
@@ -1184,6 +1441,7 @@ export function encodePredicate(
 
   if (node.type === "MemberExpression") {
     const name = flattenMemberExpression(node);
+    if (name && properties?.has(name)) return properties.get(name);
     if (name) {
       return z3.Real.const(name);
     }
@@ -1191,7 +1449,8 @@ export function encodePredicate(
 
   if (
     node.type === "NumericLiteral" ||
-    (node.type === "Literal" && typeof node.value === "number")
+    ((node.type === "StringLiteral" || node.type === "Literal") &&
+      (typeof node.value === "number" || typeof node.value === "string"))
   ) {
     return encodeLiteral(node.value, z3);
   }
@@ -1204,7 +1463,7 @@ export function encodePredicate(
   }
 
   if (node.type === "UnaryExpression") {
-    const arg = encodePredicate(node.argument, z3, solver, module, bindings);
+    const arg = encodePredicate(node.argument, z3, solver, module, bindings, properties, functions);
     if (arg) {
       if (node.operator === "!") {
         if (z3.isBool(arg)) return z3.Not(arg);
@@ -1221,7 +1480,15 @@ export function encodePredicate(
   }
 
   if (node.type === "AwaitExpression") {
-    const awaited = encodePredicate(node.argument, z3, solver, module, bindings);
+    const awaited = encodePredicate(
+      node.argument,
+      z3,
+      solver,
+      module,
+      bindings,
+      properties,
+      functions,
+    );
     if (awaited) return awaited;
     const id =
       typeof node.start === "number"
@@ -1232,6 +1499,60 @@ export function encodePredicate(
 
   if (node.type === "CallExpression") {
     const callee = node.callee;
+    const functionKey =
+      callee?.type === "Identifier" ? callee.name : flattenMemberExpression(callee);
+    const summary = functionKey
+      ? (functions?.get(functionKey) ?? properties?.get(functionKey))
+      : undefined;
+    if (summary && summary.body && depth < 8) {
+      const localBindings = new Map<string, any>(summary.closure as Map<string, any>);
+      for (const [index, param] of summary.params.entries()) {
+        const argument = node.arguments?.[index];
+        const value = encodePredicate(
+          argument,
+          z3,
+          solver,
+          module,
+          bindings,
+          properties,
+          functions,
+        );
+        if (value != null) localBindings.set(param, value);
+      }
+      if (
+        summary.body.type === "BlockStatement" &&
+        summary.body.body?.length === 1 &&
+        summary.body.body[0]?.type === "ReturnStatement"
+      ) {
+        const returned = summary.body.body[0];
+        if (returned) {
+          return encodePredicate(
+            returned.argument,
+            z3,
+            solver,
+            module,
+            localBindings,
+            properties,
+            functions,
+            depth + 1,
+          );
+        }
+      } else {
+        return summary.body.type === "ArrowFunctionExpression" ||
+          summary.body.type === "FunctionExpression"
+          ? functionSummary(summary.body, localBindings)
+          : encodePredicate(
+              summary.body,
+              z3,
+              solver,
+              module,
+              localBindings,
+              properties,
+              functions,
+              depth + 1,
+            );
+      }
+    }
     // Handle Math.random()
     if (
       callee.type === "MemberExpression" &&
@@ -1266,8 +1587,8 @@ export function encodePredicate(
   }
 
   if (node.type === "LogicalExpression") {
-    const left = encodePredicate(node.left, z3, solver, module, bindings);
-    const right = encodePredicate(node.right, z3, solver, module, bindings);
+    const left = encodePredicate(node.left, z3, solver, module, bindings, properties, functions);
+    const right = encodePredicate(node.right, z3, solver, module, bindings, properties, functions);
     if (left && right && typeof left !== "string" && typeof right !== "string") {
       try {
         if (node.operator === "&&") return z3.And(left, right);

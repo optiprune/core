@@ -660,15 +660,18 @@ function templateParts(node: unknown): { prefix: string; suffix: string } | unde
   }
   const first = quasis[0];
   const last = quasis[quasis.length - 1];
-  const firstValue =
-    isNode(first) && isNode(first.value) && typeof first.value.cooked === "string"
-      ? first.value.cooked
-      : "";
-  const lastValue =
-    isNode(last) && isNode(last.value) && typeof last.value.cooked === "string"
-      ? last.value.cooked
-      : "";
-  return { prefix: firstValue, suffix: lastValue };
+  // TemplateElement.value is a plain `{ raw, cooked }` object in ESTree.
+  // It is not an AST node, so requiring `isNode(first.value)` silently
+  // discarded both static parts and emitted the useless `${…}` pattern.
+  const firstValue = (first as any)?.value;
+  const lastValue = (last as any)?.value;
+  const readTemplateText = (value: any): string =>
+    typeof value?.cooked === "string"
+      ? value.cooked
+      : typeof value?.raw === "string"
+        ? value.raw
+        : "";
+  return { prefix: readTemplateText(firstValue), suffix: readTemplateText(lastValue) };
 }
 
 /**
