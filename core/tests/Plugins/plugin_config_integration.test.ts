@@ -13,6 +13,7 @@ import { ExpoPlugin } from "../../src/plugins/expo-plugin.js";
 import { ReactNativePlugin } from "../../src/plugins/react-native-plugin.js";
 import { NuxtPlugin } from "../../src/plugins/nuxtjs-plugin.js";
 import { VitestPlugin } from "../../src/plugins/vitest-plugin.js";
+import { ESBuildPlugin } from "../../src/plugins/esbuild-plugin.js";
 
 const temporaryRoots: string[] = [];
 
@@ -105,6 +106,26 @@ describe("Plugin configuration integration", () => {
 
     expect(options.workspaceGlobs).toEqual(["packages/*"]);
     expect(options.repositoryType).toBe("monorepo");
+  });
+
+  it("detects esbuild from a workspace manifest before scanning source files", async () => {
+    const readFiles: string[] = [];
+    const adapter = {
+      readJson: async (file: string) =>
+        file === "packages/tooling/package.json" ? { dependencies: { esbuild: "1.0.0" } } : {},
+      findFiles: async () => ["package.json", "packages/tooling/package.json"],
+      folderExists: async () => false,
+      findFilesByGlob: async () => {
+        throw new Error("source scanning should not run after manifest detection");
+      },
+      readFile: async (file: string) => {
+        readFiles.push(file);
+        return "";
+      },
+    } as any;
+
+    await expect(ESBuildPlugin.detect!(adapter)).resolves.toBe(true);
+    expect(readFiles).toEqual([]);
   });
 
   it("does not classify a next dependency alone as a Next.js application", async () => {

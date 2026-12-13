@@ -303,9 +303,12 @@ export function propagatePluginReachability(
   context: AnalysisContext,
   modules: Map<string, ModuleRecord>,
 ): void {
+  // Plugins may add concrete entry points without directly marking the file
+  // reachable. Seed the traversal with both forms of plugin evidence.
+  const pluginSeeds = new Set([...context.reachable, ...context.entryPoints]);
   const newReachability = calculateReachability(
     modules,
-    context.reachable,
+    pluginSeeds,
     context.options.ignoreUnknownImport,
   );
   for (const r of newReachability.reachable) context.reachable.add(r);

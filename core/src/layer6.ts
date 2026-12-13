@@ -834,6 +834,7 @@ export async function analyzeLayer6(context: AnalysisContext): Promise<Finding[]
         ...Object.keys(dependencies),
         ...Object.keys(devDependencies),
         ...Object.keys(pkg.peerDependencies || {}),
+        ...Object.keys(pkg.optionalDependencies || {}),
       ]);
 
       if (context.options.monorepo && pkgName !== "root") {
@@ -997,6 +998,7 @@ export async function analyzeLayer6(context: AnalysisContext): Promise<Finding[]
         if (
           !allDeclaredDeps.has(imp) &&
           !workspacePackageNames.has(imp) &&
+          !(isRootMonorepoManifest && workspaceDeclares(imp)) &&
           !imp.startsWith(".") &&
           !imp.startsWith("/") &&
           !imp.includes(":") &&
