@@ -1,0 +1,52 @@
+{
+  "routes": [
+    {
+      "path": "/",
+      "title": "OptiPrune 2.0"
+    },
+    {
+      "path": "/docs",
+      "title": "OptiPrune 2.x Docs"
+    },
+    {
+      "path": "/docs/:slug",
+      "title": "OptiPrune 2.x Documentation"
+    },
+    {
+      "path": "/blog",
+      "title": "OptiPrune 2.x Blog"
+    },
+    {
+      "path": "/plugins",
+      "title": "OptiPrune 2.x Plugin Registry"
+    },
+    {
+      "path": "/1x",
+      "title": "OptiPrune 1.x"
+    },
+    {
+      "path": "/1x/docs",
+      "title": "OptiPrune 1.x Docs"
+    },
+    {
+      "path": "/1x/docs/:slug",
+      "title": "OptiPrune 1.x Documentation"
+    },
+    {
+      "path": "/1x/plugins",
+      "title": "OptiPrune 1.x Plugins"
+    },
+    {
+      "path": "/1x/blog",
+      "title": "OptiPrune 1.x Blog"
+    },
+    {
+      "path": "/1x/blogs",
+      "title": "OptiPrune 1.x Blog"
+    },
+    {
+      "path": "/1x/blogs.html",
+      "title": "OptiPrune 1.x Blog"
+    }
+  ]
+}
