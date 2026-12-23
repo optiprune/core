@@ -285,12 +285,30 @@ export const BabelPlugin: AnalyzerPlugin = {
         }
       }
 
-      // 4. Detect @babel/core API usage (transformFileSync, transformSync, parseSync, etc.)
+      // 4. Only match Babel API calls when the file actually imports @babel/*
+      const deps = adapter.getAst(fileId);
+      const hasBabelImport = Boolean(
+        deps?.body?.some?.(
+          (stmt: any) =>
+            stmt?.type === "ImportDeclaration" &&
+            typeof stmt.source?.value === "string" &&
+            stmt.source.value.startsWith("@babel/"),
+        ) ||
+        deps?.program?.body?.some?.(
+          (stmt: any) =>
+            stmt?.type === "ImportDeclaration" &&
+            typeof stmt.source?.value === "string" &&
+            stmt.source.value.startsWith("@babel/"),
+        ),
+      );
+      if (!hasBabelImport) return;
+
+      // 4a. Detect @babel/core API usage (transformFileSync, transformSync, parseSync, etc.)
       if (t.isCallExpression(node)) {
         if (t.isMemberExpression(node.callee)) {
           const obj = (node.callee as any).object;
           const prop = (node.callee as any).property;
-          if (t.isIdentifier(obj) && t.isIdentifier(prop)) {
+          if (t.isIdentifier(obj) && t.isIdentifier(prop) && obj.name !== "JSON") {
             const babelMethods = [
               "transformFileSync",
               "transformSync",

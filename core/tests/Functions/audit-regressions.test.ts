@@ -18,6 +18,10 @@ import { PluginEngine } from "../../src/engine.js";
 import { VueJsPlugin } from "../../src/plugins/vuejs-plugin.js";
 import { CapacitorPlugin } from "../../src/plugins/capacitor-plugin.js";
 import { ObjectMemberPlugin } from "../../src/plugins/object-member-plugin.js";
+import { BabelPlugin } from "../../src/plugins/babel-plugin.js";
+import { ESBuildPlugin } from "../../src/plugins/esbuild-plugin.js";
+import { WorkerPlugin } from "../../src/plugins/worker-plugin.js";
+import { NodeBuiltinPlugin } from "../../src/plugins/node-types-plugin.js";
 import { parsePluginJson } from "../../src/json-utils.js";
 import type { AnalysisContext, AnalysisReport, ModuleRecord } from "../../src/types.js";
 
@@ -439,5 +443,164 @@ describe("audit regression fixes", () => {
     } finally {
       await fs.rm(rootDir, { recursive: true, force: true });
     }
+  });
+
+  it("ignores JSON.parse() in BabelPlugin and unrelated .build() calls in ESBuildPlugin", async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "optiprune-babel-esbuild-"));
+    try {
+      await fs.writeFile(
+        path.join(rootDir, "package.json"),
+        JSON.stringify({ dependencies: { "@babel/core": "^7.0.0", esbuild: "^0.25.0" } }),
+      );
+      const file = path.join(rootDir, "src/util.ts");
+      const source = 'export function run(s: string) { const b = { build() {} }; b.build(); return JSON.parse(s); }\n';
+      const modules = new Map<string, ModuleRecord>([[file, parseModule(source, file)]]);
+      const context: AnalysisContext = {
+        options: {
+          ...DEFAULT_CONFIG,
+          rootDir,
+          entry: [],
+          extensions: [...DEFAULT_CONFIG.extensions],
+          ignore: [],
+          ignoreDependencies: [],
+          packageIgnoreDependencies: new Map(),
+          externalContracts: [],
+          pathAliases: new Map(),
+          packageImports: new Map(),
+          layers: { ...DEFAULT_CONFIG.layers },
+          rules: { ...DEFAULT_CONFIG.rules },
+          plugins: { ...DEFAULT_CONFIG.plugins },
+          workspaceGlobs: [],
+          projectPatterns: [],
+          unreachableFileIgnorePatterns: [],
+          protectedExportPatterns: [],
+          frameworks: [],
+        },
+        modules,
+        entryPoints: new Set(),
+        reachable: new Set(),
+        maybeReachable: new Set(),
+        components: [],
+        usedExports: new Set(),
+        usedPackages: new Set(),
+        enabledPlugins: new Set(),
+        usedExportConfidence: new Map(),
+        semanticConfigMembers: new Set(),
+        runtimeUsedMembers: new Set(),
+        usedMembers: new Set(),
+        runtimeUsedFiles: new Set(),
+      } as AnalysisContext;
+
+      const engine = new PluginEngine();
+      engine.register(BabelPlugin);
+      engine.register(ESBuildPlugin);
+      await engine.run(context);
+
+      expect(context.usedPackages.has("@babel/core")).toBe(false);
+      expect(context.usedPackages.has("esbuild")).toBe(false);
+      expect(context.reachable.has(file)).toBe(false);
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles new URL() workers in WorkerPlugin and does not mark builtin-importing files used in NodeBuiltinPlugin", async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "optiprune-worker-node-"));
+    try {
+      await fs.writeFile(
+        path.join(rootDir, "package.json"),
+        JSON.stringify({ devDependencies: { "@types/node": "^22.0.0" } }),
+      );
+      const entry = path.join(rootDir, "src/main.ts");
+      const worker = path.join(rootDir, "src/calc.worker.mts");
+      const helper = path.join(rootDir, "src/helper.ts");
+      const modules = new Map<string, ModuleRecord>([
+        [entry, parseModule('const w = new Worker(new URL("./calc.worker.mts", import.meta.url)); void w;\n', entry)],
+        [worker, parseModule("export const ok = true;\n", worker)],
+        [helper, parseModule('import path from "node:path"; export const sep = path.sep;\n', helper)],
+      ]);
+      const context: AnalysisContext = {
+        options: {
+          ...DEFAULT_CONFIG,
+          rootDir,
+          entry: [],
+          extensions: [...DEFAULT_CONFIG.extensions],
+          ignore: [],
+          ignoreDependencies: [],
+          packageIgnoreDependencies: new Map(),
+          externalContracts: [],
+          pathAliases: new Map(),
+          packageImports: new Map(),
+          layers: { ...DEFAULT_CONFIG.layers },
+          rules: { ...DEFAULT_CONFIG.rules },
+          plugins: { ...DEFAULT_CONFIG.plugins },
+          workspaceGlobs: [],
+          projectPatterns: [],
+          unreachableFileIgnorePatterns: [],
+          protectedExportPatterns: [],
+          frameworks: [],
+        },
+        modules,
+        entryPoints: new Set(),
+        reachable: new Set(),
+        maybeReachable: new Set(),
+        components: [],
+        usedExports: new Set(),
+        usedPackages: new Set(),
+        enabledPlugins: new Set(),
+        usedExportConfidence: new Map(),
+        semanticConfigMembers: new Set(),
+        runtimeUsedMembers: new Set(),
+        usedMembers: new Set(),
+        runtimeUsedFiles: new Set(),
+      } as AnalysisContext;
+
+      const engine = new PluginEngine();
+      engine.register(WorkerPlugin);
+      engine.register(NodeBuiltinPlugin);
+      await engine.run(context);
+
+      expect(context.reachable.has(worker)).toBe(true);
+      expect(context.reachable.has(helper)).toBe(false);
+      expect(context.usedPackages.has("@types/node")).toBe(true);
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps schema.json aligned with Config layer defaults and new options", async () => {
+    const schemaPath = path.resolve(__dirname, "../../../schema.json");
+    const schema = JSON.parse(await fs.readFile(schemaPath, "utf8"));
+    for (const key of [
+      "reportUnusedExportsInUnreachableFiles",
+      "includeEntryExports",
+      "includeEntryMembers",
+      "production",
+      "tagHints",
+      "ignoreTags",
+      "publicTags",
+      "cycles",
+      "ignoreTests",
+      "ignoreUnknownImport",
+      "schemaEnums",
+      "sourceMapping",
+      "stopNewCacheOnUpdate",
+      "maxWorkers",
+      "cacheFrom",
+      "cacheTo",
+    ]) {
+      expect(schema.properties).toHaveProperty(key);
+    }
+    expect(schema.properties.layers.properties).toHaveProperty("skipSmt");
+    expect(schema.properties.layers.properties.smtTimeoutMs.default).toBe(
+      DEFAULT_CONFIG.layers.smtTimeoutMs,
+    );
+    expect(schema.properties.layers.properties.isolateMemoryLimitMb.default).toBe(
+      DEFAULT_CONFIG.layers.isolateMemoryLimitMb,
+    );
+    expect(schema.properties.layers.properties.enableConcolicProof.default).toBe(
+      DEFAULT_CONFIG.layers.enableConcolicProof,
+    );
+    expect(schema.properties.fix.oneOf[1].properties).toHaveProperty("force");
   });
 });

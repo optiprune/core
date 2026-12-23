@@ -65,12 +65,30 @@ interface FileState {
   emitted: Set<string>;
 }
 
-const stateByFile = new Map<string, FileState>();
-let packageDeclared = false;
-let reportedMissingDependency = false;
+interface PluginState {
+  byFile: Map<string, FileState>;
+  packageDeclared: boolean;
+  reportedMissingDependency: boolean;
+}
 
-function stateFor(file: string): FileState {
-  let state = stateByFile.get(file);
+const stateByAdapter = new WeakMap<PluginAdapter, PluginState>();
+
+function pluginStateFor(adapter: PluginAdapter): PluginState {
+  let pluginState = stateByAdapter.get(adapter);
+  if (!pluginState) {
+    pluginState = {
+      byFile: new Map(),
+      packageDeclared: false,
+      reportedMissingDependency: false,
+    };
+    stateByAdapter.set(adapter, pluginState);
+  }
+  return pluginState;
+}
+
+function stateFor(adapter: PluginAdapter, file: string): FileState {
+  const byFile = pluginStateFor(adapter).byFile;
+  let state = byFile.get(file);
   if (!state) {
     state = {
       origins: new Map(),
@@ -80,7 +98,7 @@ function stateFor(file: string): FileState {
       importedSessionNames: new Set(["LlamaChatSession"]),
       emitted: new Set(),
     };
-    stateByFile.set(file, state);
+    byFile.set(file, state);
   }
   return state;
 }
@@ -259,8 +277,9 @@ function resolveOrigin(state: FileState, node: any, scope: string): Origin | und
 }
 
 function reportMissingDependency(file: string, state: FileState, adapter: PluginAdapter): void {
-  if (packageDeclared || reportedMissingDependency) return;
-  reportedMissingDependency = true;
+  const pluginState = pluginStateFor(adapter);
+  if (pluginState.packageDeclared || pluginState.reportedMissingDependency) return;
+  pluginState.reportedMissingDependency = true;
   emitOnce(state, adapter, `missing-dependency:${file}`, {
     rule: "missing-dependency",
     severity: "error",
@@ -596,10 +615,11 @@ export const NodeLlamaCppPlugin: AnalyzerPlugin = {
   },
   lifecycle: {
     onProjectInit: async (adapter) => {
-      stateByFile.clear();
-      reportedMissingDependency = false;
+      const pluginState = pluginStateFor(adapter);
+      pluginState.byFile.clear();
+      pluginState.reportedMissingDependency = false;
       const pkg = await adapter.readJson("package.json");
-      packageDeclared = !!(
+      pluginState.packageDeclared = !!(
         pkg?.dependencies?.[PACKAGE_NAME] ||
         pkg?.devDependencies?.[PACKAGE_NAME] ||
         pkg?.peerDependencies?.[PACKAGE_NAME]
@@ -614,14 +634,16 @@ export const NodeLlamaCppPlugin: AnalyzerPlugin = {
       }
     },
     onASTNode: (node: any, file, adapter, ancestors = []) => {
-      const state = stateFor(file);
+      const state = stateFor(adapter, file);
       registerImport(node, file, state, adapter);
       registerVariable(node, file, ancestors, state, adapter);
       trackDisposal(node, file, ancestors, state);
       reportSharedSequence(node, file, ancestors, state, adapter);
     },
     onAnalysisComplete: (adapter) => {
-      for (const [file, state] of stateByFile) auditContextLifecycle(file, state, adapter);
+      const pluginState = pluginStateFor(adapter);
+      for (const [file, state] of pluginState.byFile) auditContextLifecycle(file, state, adapter);
+      pluginState.byFile.clear();
     },
   },
 };

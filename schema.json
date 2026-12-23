@@ -78,10 +78,116 @@
       "default": true,
       "description": "When true, flags exported symbols that are never imported elsewhere in the project."
     },
+    "reportUnusedExportsInUnreachableFiles": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, also reports unused exports declared inside unreachable files."
+    },
     "includeConventionalEntries": {
       "type": "boolean",
       "default": true,
       "description": "Automatically recognizes framework conventions (e.g., index.ts, main.js, App.tsx) as entry points."
+    },
+    "includeEntryExports": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, reports unused exports declared directly in entry files."
+    },
+    "includeEntryMembers": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, reports unused members declared in objects exported directly from entry files."
+    },
+    "production": {
+      "type": "boolean",
+      "default": false,
+      "description": "Enable production-mode analysis excluding test files from acting as entry roots."
+    },
+    "tagHints": {
+      "type": "object",
+      "description": "Map of JSDoc tag names to semantic handling ('ignore' or 'public').",
+      "additionalProperties": {
+        "type": "string",
+        "enum": ["ignore", "public"]
+      }
+    },
+    "ignoreTags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "JSDoc tags that cause matching exports or files to be ignored."
+    },
+    "publicTags": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [],
+      "description": "JSDoc tags that mark matching exports as part of the public API."
+    },
+    "cycles": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, displays detected dependency cycles in terminal output."
+    },
+    "ignoreTests": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, excludes test files, fixtures, and test directories from analysis."
+    },
+    "ignoreUnknownImport": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, ignores dynamic import patterns and unknown dynamic imports for reachability."
+    },
+    "schemaEnums": {
+      "type": "object",
+      "description": "Optional mapping of schema enum identifiers to allowed string values.",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "sourceMapping": {
+      "type": "object",
+      "description": "Reverse mapping configuration from compiled build artifacts back to source files.",
+      "properties": {
+        "compilerExtensions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "outDir": {
+          "type": "string"
+        },
+        "rootDir": {
+          "type": "string"
+        }
+      }
+    },
+    "stopNewCacheOnUpdate": {
+      "type": "boolean",
+      "default": false,
+      "description": "Reuse cache entries across Core or plugin version updates."
+    },
+    "maxWorkers": {
+      "type": "integer",
+      "minimum": 0,
+      "default": 4,
+      "description": "Maximum parser worker threads (0 forces synchronous parsing)."
+    },
+    "cacheFrom": {
+      "type": "string",
+      "description": "Path to import an analysis cache JSON file from before analysis."
+    },
+    "cacheTo": {
+      "type": "string",
+      "description": "Path to export the analysis cache JSON file to after analysis."
     },
     "failOn": {
       "type": "string",
@@ -106,7 +212,7 @@
           "properties": {
             "confidence": {
               "type": "string",
-              "enum": ["high", "medium+", "low+", "all"],
+              "enum": ["high", "medium+", "low+", "low", "all"],
               "default": "high",
               "description": "Minimum confidence level to apply a fix."
             },
@@ -115,12 +221,17 @@
               "items": {
                 "type": "string"
               },
-              "description": "List of fix categories or individual rule names. Categories include exports, files, dependencies, and conditions. Supported core rules include unused-export, unused-member, unreachable-file, unused-dependency, unused-dev-dependency, and constant-condition.",
+              "description": "List of fix categories or individual rule names. Categories include exports, files, dependencies, devDependencies, conditions, and json. Supported core rules include unused-export, unused-member, unreachable-file, unused-dependency, unused-dev-dependency, constant-condition, and parse-recovery.",
               "examples": [
                 ["files", "dependencies"],
                 ["exports"],
-                ["files", "dependencies", "exports", "conditions"]
+                ["files", "dependencies", "devDependencies", "exports", "conditions", "json"]
               ]
+            },
+            "force": {
+              "type": "boolean",
+              "default": false,
+              "description": "Allow selected fixes when the source edit would otherwise be considered unsafe."
             },
             "dryRun": {
               "type": "boolean",
@@ -175,24 +286,29 @@
         "smtTimeoutMs": {
           "type": "integer",
           "minimum": 0,
-          "default": 10000,
+          "default": 100,
           "description": "Maximum time limit in milliseconds allocated to the SMT solver per proof attempt."
         },
         "isolateMemoryLimitMb": {
           "type": "integer",
           "minimum": 1,
-          "default": 128,
+          "default": 16,
           "description": "Maximum V8 isolate heap memory limit in Megabytes allocated per worker thread."
         },
         "enableConcolicProof": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "description": "Enables concolic execution engine for deep reachability and dead-path proofs."
         },
         "skip3": {
           "type": "boolean",
           "default": false,
           "description": "Skips Execution Layer 3 (SMT/Z3 solver) pass during analysis."
+        },
+        "skipSmt": {
+          "type": "boolean",
+          "default": false,
+          "description": "Disables SMT / Layer 3 checks and suppresses impossible-condition findings."
         },
         "skip4": {
           "type": "boolean",

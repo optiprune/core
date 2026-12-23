@@ -267,8 +267,22 @@ export const ESBuildPlugin: AnalyzerPlugin = {
         }
       }
 
-      // 3. Detect esbuild API calls & entryPoints extraction
+      // 3. Detect esbuild API calls & entryPoints extraction (only when file imports esbuild)
       if (t.isCallExpression(node)) {
+        const ast = adapter.getAst(fileId);
+        const body = ast?.body ?? ast?.program?.body ?? [];
+        const hasEsbuildImport = body.some(
+          (stmt: any) =>
+            (stmt?.type === "ImportDeclaration" && stmt.source?.value === "esbuild") ||
+            (stmt?.type === "VariableDeclaration" &&
+              stmt.declarations?.some?.(
+                (decl: any) =>
+                  decl?.init?.type === "CallExpression" &&
+                  decl.init.callee?.name === "require" &&
+                  decl.init.arguments?.[0]?.value === "esbuild",
+              )),
+        );
+        if (!hasEsbuildImport) return;
         let methodName: string | null = null;
 
         // Matches esbuild.build(...) or esbuild.context(...)

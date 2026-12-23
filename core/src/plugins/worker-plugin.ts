@@ -2,7 +2,20 @@ import { AnalyzerPlugin } from "../types.js";
 import { t } from "../ast-utils.js";
 import path from "pathe";
 
-const WORKER_FILE_PATTERN = /\.(worker|sw)\.[jt]sx?$/i;
+const WORKER_FILE_PATTERN = /\.(worker|sw)\.[cm]?[jt]sx?$/i;
+
+function extractWorkerPath(arg: any): string | undefined {
+  if (t.isStringLiteral(arg)) return arg.value;
+  if (
+    arg?.type === "NewExpression" &&
+    t.isIdentifier(arg.callee) &&
+    arg.callee.name === "URL" &&
+    t.isStringLiteral(arg.arguments?.[0])
+  ) {
+    return arg.arguments[0].value;
+  }
+  return undefined;
+}
 
 export const WorkerPlugin: AnalyzerPlugin = {
   name: "worker-plugin",
@@ -19,18 +32,15 @@ export const WorkerPlugin: AnalyzerPlugin = {
     },
 
     onASTNode: (node: any, fileId, adapter) => {
-      // 1. Detect 'new Worker("./worker.js")' or 'new SharedWorker("./shared.js")'
+      // 1. Detect 'new Worker("./worker.js")', 'new SharedWorker(...)', or
+      //    'new Worker(new URL("./worker.ts", import.meta.url))'
       if (t.isNewExpression(node) && t.isIdentifier(node.callee)) {
         if (node.callee.name === "Worker" || node.callee.name === "SharedWorker") {
           adapter.markAsUsed(fileId);
 
-          // Attempt to mark the referenced worker script file as used
-          const firstArg = node.arguments[0];
-          if (t.isStringLiteral(firstArg)) {
-            const relativeWorkerPath = firstArg.value;
-            const dir = path.dirname(fileId);
-            const resolvedWorker = path.normalize(path.join(dir, relativeWorkerPath));
-            adapter.markAsUsed(resolvedWorker);
+          const relativeWorkerPath = extractWorkerPath(node.arguments[0]);
+          if (relativeWorkerPath) {
+            adapter.markRelativeFileAsUsed(fileId, relativeWorkerPath);
           }
         }
       }
@@ -45,17 +55,16 @@ export const WorkerPlugin: AnalyzerPlugin = {
         const obj = node.callee.object;
         if (
           t.isMemberExpression(obj) &&
+          t.isIdentifier(obj.object) &&
+          obj.object.name === "navigator" &&
           t.isIdentifier(obj.property) &&
           obj.property.name === "serviceWorker"
         ) {
           adapter.markAsUsed(fileId);
 
-          const firstArg = node.arguments[0];
-          if (t.isStringLiteral(firstArg)) {
-            const relativeSwPath = firstArg.value;
-            const dir = path.dirname(fileId);
-            const resolvedSw = path.normalize(path.join(dir, relativeSwPath));
-            adapter.markAsUsed(resolvedSw);
+          const relativeSwPath = extractWorkerPath(node.arguments[0]);
+          if (relativeSwPath) {
+            adapter.markRelativeFileAsUsed(fileId, relativeSwPath);
           }
         }
       }

@@ -3,7 +3,7 @@ import path from "pathe";
 import { AnalysisReport, Finding, FixConfig } from "./types.js";
 import { readJsonFile } from "./fs-utils.js";
 import { repairJsonDocument } from "./json-utils.js";
-import { parseWithYukuBackend } from "./parser.js";
+import { parseWithYukuBackend, extractSfcScript } from "./parser.js";
 
 const CONFIDENCE_LEVELS: Record<string, number> = {
   low: 1,
@@ -317,8 +317,18 @@ function forceObjectMemberEdit(source: string, finding: Finding): TextEdit | nul
 
 function sourceParses(source: string, file: string): boolean {
   const extension = extensionOf(file);
-  if (!SUPPORTED_SOURCE_EXTENSIONS.has(extension) || extension === ".vue") return true;
+  if (!SUPPORTED_SOURCE_EXTENSIONS.has(extension)) return true;
   try {
+    if (extension === ".vue") {
+      const extracted = extractSfcScript(source, file);
+      if (!extracted.hasScript) return true;
+      const result = parseWithYukuBackend(extracted.scriptContent, {
+        lang: extracted.lang,
+        sourceType: "module",
+        semanticErrors: false,
+      });
+      return !result.diagnostics.some((diagnostic) => diagnostic.severity === "error");
+    }
     const lang =
       extension === ".tsx"
         ? "tsx"
