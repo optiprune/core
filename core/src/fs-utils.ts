@@ -1,4 +1,5 @@
 import { promises as fs } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseJsonDocument, type JsonParseResult } from "./json-utils.js";
 import { loadSourceMappings, sourceCandidatesForOutput } from "./source-mapping.js";
 import {
@@ -103,8 +104,11 @@ export function normalizeCanonicalPath(filePath: string): string {
     posixPath = posixPath.charAt(0).toUpperCase() + posixPath.slice(1);
   }
   const normalized = normalize(posixPath);
+  const isWindowsDriveRoot = /^[A-Za-z]:\/$/.test(normalized);
   const result =
-    normalized.length > 1 && normalized.endsWith("/") ? normalized.slice(0, -1) : normalized;
+    normalized.length > 1 && normalized.endsWith("/") && !isWindowsDriveRoot
+      ? normalized.slice(0, -1)
+      : normalized;
 
   if (normalizedPathCache.size >= NORMALIZED_PATH_CACHE_LIMIT) normalizedPathCache.clear();
   normalizedPathCache.set(filePath, result);
@@ -172,6 +176,23 @@ export function globToRegExp(pattern: string): RegExp {
       source += "[^/]*";
     } else if (char === "?") {
       source += "[^/]";
+    } else if (char === "{") {
+      const closeIndex = cleanPattern.indexOf("}", index + 1);
+      if (closeIndex > index + 1) {
+        const alternatives = cleanPattern
+          .slice(index + 1, closeIndex)
+          .split(",")
+          .map((alt) =>
+            alt
+              .replace(/\*\*/g, ".*")
+              .replace(/[|\\{}()[\]^$+?.]/g, (ch) => (ch === "?" ? "[^/]" : `\\${ch}`))
+              .replace(/\*/g, "[^/]*"),
+          );
+        source += `(?:${alternatives.join("|")})`;
+        index = closeIndex;
+      } else {
+        source += "\\{";
+      }
     } else {
       source += escapeRegex(char ?? "");
     }
@@ -200,7 +221,13 @@ export function matchesAnyGlob(
 
   if (rootDir) {
     const normalizedRoot = normalizeAbsolute(rootDir);
-    if (target.startsWith(normalizedRoot)) {
+    const rootPrefix = normalizedRoot.endsWith("/") ? normalizedRoot : `${normalizedRoot}/`;
+    const isSameOrInside =
+      process.platform === "win32"
+        ? target.toLowerCase() === normalizedRoot.toLowerCase() ||
+          target.toLowerCase().startsWith(rootPrefix.toLowerCase())
+        : target === normalizedRoot || target.startsWith(rootPrefix);
+    if (isSameOrInside) {
       target = patheRelative(normalizedRoot, target);
     }
   }
@@ -314,9 +341,16 @@ export function resolveLocalSpecifier(
     ".json",
   ],
 ): string | undefined {
-  const cleaned = removeQueryAndHash(rawSpecifier);
+  let cleaned = removeQueryAndHash(rawSpecifier);
   if (!isLikelyLocalSpecifier(cleaned)) {
     return undefined;
+  }
+  if (cleaned.startsWith("file:")) {
+    try {
+      cleaned = fileURLToPath(cleaned);
+    } catch {
+      return undefined;
+    }
   }
 
   const sourceDir = dirname(normalizeCanonicalPath(sourceFilePath));

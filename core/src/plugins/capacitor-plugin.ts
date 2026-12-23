@@ -111,7 +111,7 @@ async function inspectNativeBridge(adapter: any): Promise<void> {
 
     // Generic fallback for Plugin/Bridge contract interfaces
     const genericIfaceRegex =
-      /(?:export\s+)?(?:interface|type)\s+([A-Za-z0-9_$]*(?:Plugin\vert{}Bridge\vert{}Contract)[A-Za-z0-9_$]*)[^{]*\{([\s\S]*?)\}/g;
+      /(?:export\s+)?(?:interface|type)\s+([A-Za-z0-9_$]*(?:Plugin|Bridge|Contract)[A-Za-z0-9_$]*)[^{]*\{([\s\S]*?)\}/g;
     for (const ifaceMatch of source.matchAll(genericIfaceRegex)) {
       const body = ifaceMatch[2] ?? "";
       const bodyOffset = (ifaceMatch.index ?? 0) + ifaceMatch[0].indexOf(body);

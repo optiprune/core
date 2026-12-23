@@ -1107,7 +1107,8 @@ export async function analyzeLayer6(context: AnalysisContext): Promise<Finding[]
         if (dep === "@types/node") continue;
 
         if (dep.startsWith("@types/")) {
-          const basePkg = dep.slice(7).replace("__", "/");
+          const typeName = dep.slice(7);
+          const basePkg = typeName.includes("__") ? `@${typeName.replace("__", "/")}` : typeName;
           if (
             hasReachableImport(basePkg) ||
             reachableGlobalImports.has(basePkg) ||
@@ -1186,7 +1187,8 @@ export async function analyzeLayer6(context: AnalysisContext): Promise<Finding[]
         if (packagePeerUsage.has(dep)) continue;
         if (OPTIPRUNE_PROTECTED_PACKAGES.has(dep)) continue;
         if (dep.startsWith("@types/")) {
-          const basePkg = dep.slice(7).replace("__", "/");
+          const typeName = dep.slice(7);
+          const basePkg = typeName.includes("__") ? `@${typeName.replace("__", "/")}` : typeName;
           if (dep === "@types/node") continue;
           if (
             hasReachableImport(basePkg) ||

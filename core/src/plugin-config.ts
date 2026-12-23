@@ -1,4 +1,6 @@
 import { parseModule, walkAst } from "./parser.js";
+import { parsePluginJson } from "./json-utils.js";
+import { fileExists } from "./plugin-utils.js";
 import type { PluginAdapter } from "./types.js";
 
 export type StaticConfigValue =
@@ -143,14 +145,14 @@ export async function loadStaticPluginConfig(
   packageJsonKey?: string,
 ): Promise<LoadedPluginConfig | undefined> {
   for (const configFile of configFiles) {
-    if (!(await adapter.folderExists(configFile))) continue;
+    if (!(await fileExists(adapter, configFile))) continue;
     const source = await adapter.readFile(configFile);
     if (!source) continue;
 
     try {
       const config =
         configFile.endsWith(".json") || configFile.endsWith(".jsonc")
-          ? (JSON.parse(stripJsonComments(source)) as Record<string, StaticConfigValue>)
+          ? (parsePluginJson(source) as Record<string, StaticConfigValue>)
           : parseStaticModuleConfig(source, configFile);
       if (config && !Array.isArray(config)) {
         adapter.markAsUsed(configFile);

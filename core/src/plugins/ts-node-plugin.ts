@@ -1,4 +1,5 @@
 import { AnalyzerPlugin } from "../types.js";
+import { parsePluginJson } from "../json-utils.js";
 import { tokenizeCommand } from "../plugin-utils.js";
 
 const TS_NODE_PACKAGES = ["ts-node", "tsconfig-paths"];
@@ -6,15 +7,7 @@ const TS_NODE_PACKAGES = ["ts-node", "tsconfig-paths"];
 const TS_NODE_CONFIG_FILES = ["tsconfig.json", "tsconfig.node.json"];
 
 function parseJsonc<T = any>(content: string): T | null {
-  try {
-    const cleanJson = content
-      .replace(/\/\/.*/g, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/,(\s*[\]}])/g, "$1");
-    return JSON.parse(cleanJson);
-  } catch {
-    return null;
-  }
+  return parsePluginJson<T>(content);
 }
 
 export const TsNodePlugin: AnalyzerPlugin = {

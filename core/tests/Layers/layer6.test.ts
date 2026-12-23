@@ -1,12 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import path from "path";
+import os from "os";
 import fs from "fs";
 import { analyzeLayer6, buildLockfileGraph } from "../../src/layer6.js";
 import type { AnalysisContext } from "../../src/types.js";
 
 describe("Layer 6: Dependency & Boundary Engine", () => {
   it("should identify unused dependencies from package.json", async () => {
-    const mockRootDir = path.resolve("/tmp/optiprune-test-layer6");
+    const mockRootDir = path.join(os.tmpdir(), "optiprune-test-layer6");
     if (!fs.existsSync(mockRootDir)) fs.mkdirSync(mockRootDir, { recursive: true });
 
     // Mock package.json

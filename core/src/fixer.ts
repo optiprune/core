@@ -94,8 +94,9 @@ function exportTokenForFinding(
   const from = finding.location
     ? Math.max(0, lineBounds(source, finding.location.start.line)?.start ?? 0)
     : 0;
+  const escapedExportName = exportName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const declaration = new RegExp(
-    String.raw`\bexport\s+(?:default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\s+${exportName}\b)`,
+    String.raw`\bexport\s+(?:default\s+)?(?=(?:async\s+)?(?:function|class|const|let|var)\s+${escapedExportName}\b)`,
   );
   const match = declaration.exec(source.slice(from));
   return match && match.index !== undefined
@@ -105,7 +106,7 @@ function exportTokenForFinding(
 
 function identifierCount(source: string, name: string): number {
   return (
-    source.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}\\b`, "g")) ?? []
+    source.match(new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "g")) ?? []
   ).length;
 }
 
@@ -124,7 +125,7 @@ function matchingBrace(source: string, open: number): number {
   for (let i = open; i < source.length; i++) {
     const ch = source[i];
     if (quote) {
-      if (ch === "\\\\") i++;
+      if (ch === "\\") i++;
       else if (ch === quote) quote = "";
       continue;
     }
@@ -214,7 +215,7 @@ function forceExportEdit(source: string, finding: Finding): TextEdit | null {
     const exportOffset = declarationMatch.index;
     return {
       start: exportOffset,
-      end: exportOffset + (declarationMatch[0]?.match(/\s*$/)?.[0].length ?? 0) + "export".length,
+      end: exportOffset + declarationMatch[0].length,
       replacement: "",
     };
   }
@@ -279,7 +280,7 @@ function objectMemberEdit(source: string, finding: Finding): TextEdit | null {
   );
   const match = property.exec(objectText);
   if (!match || match.index === undefined) return null;
-  const trailingComma = match[2] ? match[0].length - 1 : match[0].length;
+  const trailingComma = match[1] ? match[0].length - 1 : match[0].length;
   return {
     start: bounds.start + beforeObject + 1 + match.index,
     end: bounds.start + beforeObject + 1 + match.index + trailingComma,
@@ -308,9 +309,9 @@ function forceObjectMemberEdit(source: string, finding: Finding): TextEdit | nul
     if (!endBounds) return null;
     end = endBounds.end;
   }
-  if (source[end] === "\\r") end++;
-  if (source[end] === "\\n") end++;
-  else if (start > 0 && source[start - 1] === "\\n") start--;
+  if (source[end] === "\r") end++;
+  if (source[end] === "\n") end++;
+  else if (start > 0 && source[start - 1] === "\n") start--;
   return { start, end, replacement: "" };
 }
 
@@ -349,9 +350,33 @@ type IfRegion = {
 
 function matchingDelimiter(source: string, start: number, open: string, close: string): number {
   let depth = 0;
+  let quote = "";
   for (let i = start; i < source.length; i++) {
-    if (source[i] === open) depth++;
-    else if (source[i] === close) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      if (ch === "\\") i++;
+      else if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      const nl = source.indexOf("\n", i + 2);
+      if (nl < 0) return -1;
+      i = nl;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const closeComment = source.indexOf("*/", i + 2);
+      if (closeComment < 0) return -1;
+      i = closeComment + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === open) depth++;
+    else if (ch === close) {
       depth--;
       if (depth === 0) return i;
     }
@@ -401,13 +426,25 @@ function conditionEdit(source: string, finding: Finding, used: Set<number>): Tex
   const regions = findIfRegions(source);
   const value = finding.evidence?.conditionValue;
   const reason = finding.evidence?.reason;
-  const candidate = regions.findIndex((region, index) => {
-    if (used.has(index)) return false;
+  const targetStart = finding.location
+    ? lineBounds(source, finding.location.start.line)?.start
+    : undefined;
+  const targetEnd = finding.location
+    ? lineBounds(source, finding.location.start.line)?.end
+    : undefined;
+  const matchesCondition = (region: IfRegion): boolean => {
     if (value === true && region.condition === "true") return true;
     if (value === false && region.condition === "false") return true;
     if (reason === "unsat-path-then" && /^(?:false\s*&&|0\s*&&)/.test(region.condition))
       return true;
     return false;
+  };
+  const candidate = regions.findIndex((region, index) => {
+    if (used.has(index) || !matchesCondition(region)) return false;
+    if (targetStart !== undefined && targetEnd !== undefined) {
+      return region.start >= targetStart && region.start <= targetEnd;
+    }
+    return true;
   });
   if (candidate < 0) return null;
   used.add(candidate);
@@ -427,7 +464,13 @@ function conditionEdit(source: string, finding: Finding, used: Set<number>): Tex
       replacement: source.slice(region.elseStart, region.elseEnd),
     };
   }
-  if (isTrue) return { start: region.start, end: region.thenStart, replacement: "" };
+  if (isTrue) {
+    return {
+      start: region.start,
+      end: region.thenEnd + 1,
+      replacement: source.slice(region.thenStart, region.thenEnd),
+    };
+  }
   return { start: region.start, end: region.thenEnd + 1, replacement: "" };
 }
 
@@ -482,10 +525,14 @@ function buildSourceEdits(
     }
   }
   edits.sort((a, b) => b.start - a.start);
-  for (let i = 1; i < edits.length; i++) {
+  for (let i = 1; i < edits.length; ) {
     const previous = edits[i - 1];
     const current = edits[i];
-    if (previous && current && previous.start < current.end) edits.splice(i, 1);
+    if (previous && current && previous.start < current.end) {
+      edits.splice(i, 1);
+    } else {
+      i++;
+    }
   }
   return edits;
 }
@@ -571,8 +618,9 @@ export async function applyFixes(
       continue;
     }
 
-    if (file === "package.json" || file.endsWith("/package.json")) {
-      let changed = false;
+    const normalizedFile = file.replace(/\\/g, "/");
+    if (normalizedFile === "package.json" || normalizedFile.endsWith("/package.json")) {
+      let pkgChanged = false;
       const repairFinding = findings.find(
         (finding) =>
           finding.rule === "parse-recovery" &&
@@ -585,7 +633,6 @@ export async function applyFixes(
           const repaired = repairJsonDocument(original);
           if (repaired && repaired !== original) {
             await fs.writeFile(absolutePath, repaired);
-            changed = true;
             fixesApplied++;
             console.error(`[Fixer] ${file} (edited)`);
           }
@@ -607,7 +654,7 @@ export async function applyFixes(
           const packageName = finding.evidence.package as string;
           if (pkg[section] && Object.prototype.hasOwnProperty.call(pkg[section], packageName)) {
             delete pkg[section][packageName];
-            changed = true;
+            pkgChanged = true;
             fixesApplied++;
             console.error(`[Fixer] ${file} -> ${packageName} (removed)`);
           }
@@ -620,13 +667,13 @@ export async function applyFixes(
           pkg.devDependencies ??= {};
           if (!Object.prototype.hasOwnProperty.call(pkg.devDependencies, packageName)) {
             pkg.devDependencies[packageName] = "*";
-            changed = true;
+            pkgChanged = true;
             fixesApplied++;
             console.error(`[Fixer] ${file} -> ${packageName} (added as *)`);
           }
         }
       }
-      if (changed) await fs.writeFile(absolutePath, JSON.stringify(pkg, null, 2) + "\n");
+      if (pkgChanged) await fs.writeFile(absolutePath, JSON.stringify(pkg, null, 2) + "\n");
       continue;
     }
 

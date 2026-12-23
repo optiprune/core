@@ -1,5 +1,6 @@
 import { AnalyzerPlugin } from "../types.js";
 import { t } from "../ast-utils.js";
+import { fileExists, hasCommand, packageRoot } from "../plugin-utils.js";
 import path from "pathe";
 
 const VUE_CONFIG_FILES = ["vue.config.js", "vue.config.ts", "vue.config.cjs", "vue.config.mjs"];
@@ -9,12 +10,55 @@ const VUE_PACKAGES = [
   "vue-router",
   "pinia",
   "vuex",
+  "vue-class-component",
+  "vue-property-decorator",
   "@vue/compiler-sfc",
   "@vue/runtime-core",
   "@vue/server-renderer",
   "@vueuse/core",
   "vue-demi",
 ];
+
+const VUE_OPTION_KEYS = new Set([
+  "props",
+  "emits",
+  "data",
+  "methods",
+  "computed",
+  "watch",
+  "setup",
+  "components",
+  "directives",
+  "filters",
+  "mixins",
+  "extends",
+  "provide",
+  "inject",
+  "model",
+  "render",
+  "beforeCreate",
+  "created",
+  "beforeMount",
+  "mounted",
+  "beforeUpdate",
+  "updated",
+  "beforeDestroy",
+  "destroyed",
+  "beforeUnmount",
+  "unmounted",
+  "activated",
+  "deactivated",
+  "errorCaptured",
+]);
+
+const VUE2_GLOBAL_METHODS = new Set([
+  "use",
+  "component",
+  "directive",
+  "filter",
+  "mixin",
+  "extend",
+]);
 
 const VUE_COMPOSITION_APIS = new Set([
   // Lifecycle hooks
@@ -79,10 +123,10 @@ export const VueJsPlugin: AnalyzerPlugin = {
     }
 
     for (const configFile of VUE_CONFIG_FILES) {
-      if (await adapter.folderExists(configFile)) return true;
+      if (await fileExists(adapter, configFile)) return true;
     }
 
-    return (await adapter.folderExists("src/App.vue")) || (await adapter.folderExists("App.vue"));
+    return (await fileExists(adapter, "src/App.vue")) || (await fileExists(adapter, "App.vue"));
   },
 
   lifecycle: {
@@ -98,7 +142,7 @@ export const VueJsPlugin: AnalyzerPlugin = {
 
       let hasConfigFile = false;
       for (const configFile of VUE_CONFIG_FILES) {
-        if (await adapter.folderExists(configFile)) {
+        if (await fileExists(adapter, configFile)) {
           hasConfigFile = true;
           adapter.markAsUsed(configFile);
           break;
@@ -114,7 +158,7 @@ export const VueJsPlugin: AnalyzerPlugin = {
       // Track npm scripts invoking Vue CLI or Nuxt
       if (pkg?.scripts) {
         for (const [scriptName, scriptContent] of Object.entries(pkg.scripts)) {
-          if (typeof scriptContent === "string" && scriptContent.includes("vue-cli-service")) {
+          if (typeof scriptContent === "string" && hasCommand(scriptContent, ["vue-cli-service"])) {
             adapter.markAsUsed("package.json", `scripts:${scriptName}`);
           }
         }
@@ -156,12 +200,13 @@ export const VueJsPlugin: AnalyzerPlugin = {
       // 1. Detect ESM imports from Vue packages
       if (t.isImportDeclaration(node)) {
         const source = node.source.value;
+        const pkgName = packageRoot(source);
         if (
-          VUE_PACKAGES.includes(source) ||
-          source.startsWith("@vue/") ||
-          source.startsWith("vue-")
+          VUE_PACKAGES.includes(pkgName) ||
+          pkgName.startsWith("@vue/") ||
+          pkgName.startsWith("vue-")
         ) {
-          adapter.markPackageAsUsed(source);
+          adapter.markPackageAsUsed(pkgName);
           adapter.markAsUsed(fileId);
         }
       }
@@ -190,40 +235,66 @@ export const VueJsPlugin: AnalyzerPlugin = {
         }
       }
 
-      // 4. Handle Options API / defineComponent({ props, emits, methods, computed, setup })
+      // 4. Handle Vue 2/3 Options API: defineComponent({...}), Vue.extend({...}),
+      //    Vue.component('name', {...}), and SFC `export default {...}`
+      const markVueOptions = (obj: any) => {
+        if (!obj || !t.isObjectExpression(obj)) return;
+        for (const prop of obj.properties) {
+          const propKeyName = (prop as any).key && t.isIdentifier((prop as any).key)
+            ? (prop as any).key.name
+            : null;
+          if (propKeyName && VUE_OPTION_KEYS.has(propKeyName)) {
+            adapter.markAsUsed(fileId, propKeyName);
+          }
+        }
+      };
+
       if (
         t.isCallExpression(node) &&
         t.isIdentifier(node.callee) &&
         node.callee.name === "defineComponent" &&
         node.arguments.length > 0
       ) {
-        const firstArg = node.arguments[0];
-        if (firstArg && t.isObjectExpression(firstArg)) {
-          for (const prop of firstArg.properties) {
-            let propKeyName: string | null = null;
+        markVueOptions(node.arguments[0]);
+      }
 
-            if ((prop as any).key && t.isIdentifier((prop as any).key)) {
-              propKeyName = (prop as any).key.name;
-            }
-
-            if (
-              propKeyName &&
-              [
-                "props",
-                "emits",
-                "data",
-                "methods",
-                "computed",
-                "watch",
-                "setup",
-                "components",
-                "directives",
-              ].includes(propKeyName)
-            ) {
-              adapter.markAsUsed(fileId, propKeyName);
-            }
-          }
+      // Vue 2 global API calls: Vue.use(), Vue.component(), Vue.extend(), etc.
+      if (
+        t.isCallExpression(node) &&
+        node.callee?.type === "MemberExpression" &&
+        !node.callee.computed &&
+        t.isIdentifier(node.callee.object) &&
+        node.callee.object.name === "Vue" &&
+        t.isIdentifier(node.callee.property) &&
+        VUE2_GLOBAL_METHODS.has(node.callee.property.name)
+      ) {
+        adapter.markAsUsed(fileId);
+        adapter.markPackageAsUsed("vue");
+        if (node.callee.property.name === "extend") {
+          markVueOptions(node.arguments[0]);
+        } else if (node.callee.property.name === "component") {
+          markVueOptions(node.arguments[1]);
         }
+      }
+
+      // Vue 2 root instantiation: `new Vue({ ... })`
+      if (
+        node.type === "NewExpression" &&
+        t.isIdentifier(node.callee) &&
+        node.callee.name === "Vue"
+      ) {
+        adapter.markAsUsed(fileId);
+        adapter.markPackageAsUsed("vue");
+        markVueOptions(node.arguments[0]);
+      }
+
+      // Vue 2 SFC Options API: `export default { props, methods, components, ... }`
+      if (
+        normalized.toLowerCase().endsWith(".vue") &&
+        node.type === "ExportDefaultDeclaration" &&
+        t.isObjectExpression(node.declaration)
+      ) {
+        markVueOptions(node.declaration);
       }
     },
   },

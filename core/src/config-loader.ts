@@ -278,7 +278,7 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
 
   // ── ignore ───────────────────────────────────────────────────────────────
   const userIgnore = Array.isArray(userConfig.ignore) ? userConfig.ignore : [];
-  const ignore = Array.from(new Set([...DEFAULT_IGNORE, ...userIgnore]));
+  const ignore = Array.from(new Set([...DEFAULT_IGNORE, ...base.ignore, ...userIgnore]));
 
   // ── sourceMapping ────────────────────────────────────────────────────────
   const sourceMapping = {
@@ -321,6 +321,7 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
     ...base.layers,
     ...(userConfig.layers ?? {}),
   };
+  if (layers.skipSmt) layers.skip3 = true;
 
   // ── rules ────────────────────────────────────────────────────────────────
   const rules = {
@@ -358,6 +359,10 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
     ignoreUnknownImport: userConfig.ignoreUnknownImport ?? base.ignoreUnknownImport,
     extensions,
     ignore,
+    schemaEnums:
+      userConfig.schemaEnums && typeof userConfig.schemaEnums === "object"
+        ? { ...base.schemaEnums, ...userConfig.schemaEnums }
+        : base.schemaEnums,
     sourceMapping,
     ignoreDependencies,
     externalContracts,

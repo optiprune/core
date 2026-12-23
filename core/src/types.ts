@@ -335,6 +335,7 @@ export interface Config {
   ignoreTests?: boolean;
   /** Ignore dynamic import patterns and unknown dynamic imports for reachability. */
   ignoreUnknownImport?: boolean;
+  schemaEnums?: Record<string, string[]>;
   failOn?: FailOn;
   /** @deprecated Use `output` instead. */
   json?: boolean;
@@ -361,6 +362,8 @@ export interface Config {
     enableConcolicProof?: boolean;
     /** Skip Layer 3 (SMT / Z3 solver pass). */
     skip3?: boolean;
+    /** Alias for disabling SMT / Layer 3 checks. */
+    skipSmt?: boolean;
     /** Skip Layer 4 (node:vm sandbox pass). */
     skip4?: boolean;
   };

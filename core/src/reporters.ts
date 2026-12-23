@@ -4,7 +4,12 @@ import path from "pathe";
 function sarifUri(file: string, rootDir: string): string {
   const normalizedFile = file.replace(/\\/g, "/");
   const normalizedRoot = rootDir.replace(/\\/g, "/").replace(/\/$/, "");
-  if (normalizedFile.startsWith(`${normalizedRoot}/`)) {
+  const rootPrefix = `${normalizedRoot}/`;
+  const isInsideRoot =
+    process.platform === "win32"
+      ? normalizedFile.toLowerCase().startsWith(rootPrefix.toLowerCase())
+      : normalizedFile.startsWith(rootPrefix);
+  if (isInsideRoot) {
     return normalizedFile
       .slice(normalizedRoot.length + 1)
       .split("/")
@@ -18,7 +23,10 @@ function sarifUri(file: string, rootDir: string): string {
     /^([A-Za-z]):\//,
     (_, drive: string) => `/${drive.toUpperCase()}:/`,
   );
-  return `file://${drivePath.split("/").map(encodeURIComponent).join("/")}`;
+  return `file://${drivePath
+    .split("/")
+    .map((segment, idx) => (idx === 1 && /^[A-Z]:$/.test(segment) ? segment : encodeURIComponent(segment)))
+    .join("/")}`;
 }
 
 export function formatTerminal(

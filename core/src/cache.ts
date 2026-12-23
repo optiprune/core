@@ -1,9 +1,20 @@
 import fs from "node:fs";
 import path from "pathe";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 import type { ModuleRecord, ResolvedOptions } from "./types.js";
 
 export const CACHE_VERSION = "3.0";
+
+const CORE_VERSION = (() => {
+  try {
+    const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "package.json");
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return typeof parsed.version === "string" ? parsed.version : "unknown";
+  } catch {
+    return "unknown";
+  }
+})();
 
 export interface CacheEntry {
   /** Content fingerprint used to validate the serialized AST. */
@@ -47,7 +58,8 @@ export function getAnalysisCacheSignature(
 ): string {
   const contract = {
     cacheContract: CACHE_VERSION,
-    parserContract: "parser-v1",
+    coreVersion: CORE_VERSION,
+    parserContract: `parser-v1:${CORE_VERSION}`,
     extensions: [...options.extensions].sort(),
     ignore: [...options.ignore].sort(),
     ignoreTests: options.ignoreTests,
@@ -146,8 +158,13 @@ export function saveCache(rootDir: string, cache: AnalysisCache): void {
     const targetPath = path.join(dirPath, CACHE_FILE);
     temporaryPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temporaryPath, JSON.stringify(cache));
-    if (process.platform === "win32" && fs.existsSync(targetPath)) fs.unlinkSync(targetPath);
-    fs.renameSync(temporaryPath, targetPath);
+    try {
+      fs.renameSync(temporaryPath, targetPath);
+    } catch (renameError) {
+      if (process.platform !== "win32") throw renameError;
+      // Fallback for Windows targets where replacing an existing file fails
+      fs.copyFileSync(temporaryPath, targetPath);
+    }
   } catch {
     // Cache writes are best-effort and must never fail an analysis.
   } finally {

@@ -48,7 +48,16 @@ class MemberTrackerState {
   }
 }
 
-const state = new MemberTrackerState();
+const stateByAdapter = new WeakMap<PluginAdapter, MemberTrackerState>();
+function getState(adapter?: PluginAdapter): MemberTrackerState {
+  if (!adapter) return new MemberTrackerState();
+  let state = stateByAdapter.get(adapter);
+  if (!state) {
+    state = new MemberTrackerState();
+    stateByAdapter.set(adapter, state);
+  }
+  return state;
+}
 const STORYBOOK_FILE_REGEX = /\.(?:stories|story)\.[cm]?[jt]sx?$/i;
 
 function isStorybookStory(fileId: string): boolean {
@@ -78,14 +87,15 @@ export const ObjectMemberPlugin: AnalyzerPlugin = {
     /**
      * Resets state before a new analysis run starts.
      */
-    onProjectInit: async () => {
-      state.reset();
+    onProjectInit: async (adapter: PluginAdapter) => {
+      getState(adapter).reset();
     },
 
     /**
      * Scans AST nodes for exported object definitions and member usages.
      */
     onASTNode: (node: any, fileId: string, adapter?: PluginAdapter) => {
+      const state = getState(adapter);
       // 1. Erfassen: Named Exports -> export const config = { key: value }
       if (
         (t.isExportNamedDeclaration(node) || node.type === "ExportNamedDeclaration") &&
@@ -97,7 +107,7 @@ export const ObjectMemberPlugin: AnalyzerPlugin = {
             const members = extractObjectMembers(decl.init);
 
             if (members.size > 0) {
-              state.definitions.set(objName, {
+              state.definitions.set(`${fileId}:${objName}`, {
                 fileId,
                 members,
                 loc: decl.id.loc || node.loc,
@@ -114,7 +124,7 @@ export const ObjectMemberPlugin: AnalyzerPlugin = {
       ) {
         const members = extractObjectMembers(node.declaration);
         if (members.size > 0) {
-          state.definitions.set("default", {
+          state.definitions.set(`${fileId}:default`, {
             fileId,
             members,
             loc: node.loc,
@@ -228,7 +238,9 @@ export const ObjectMemberPlugin: AnalyzerPlugin = {
      * Cross-references registered member usages against exported definitions.
      */
     onAnalysisComplete: async (adapter: PluginAdapter) => {
-      for (const [objName, def] of state.definitions.entries()) {
+      const state = getState(adapter);
+      for (const [defKey, def] of state.definitions.entries()) {
+        const objName = defKey.slice(def.fileId.length + 1);
         // Storybook consumes CSF story object members (for example `args`) through
         // its discovery runtime rather than through local JavaScript member access.
         // Treating those members as ordinary data creates false positives.

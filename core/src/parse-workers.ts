@@ -88,6 +88,7 @@ export async function parseModulesInWorkers(
           else assign(worker);
         });
         worker.once("error", (error) => finish(error));
+        worker.once("messageerror", (error) => finish(error));
         worker.once("exit", (code) => {
           // Workers stay alive waiting for work. An exit before every task has
           // completed is always abnormal and must reject instead of hanging.
