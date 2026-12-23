@@ -244,75 +244,99 @@ export function extractSfcScript(source: string, filePath: string): SfcExtractRe
     }
   }
 
-  // ── 2. Handle <script> tags (Vue 2/3, Svelte, Astro) ─────────────────────
-  const scriptOpenRe = /<script\b/gi;
-  let openMatch: RegExpExecArray | null;
-  while ((openMatch = scriptOpenRe.exec(sanitized)) !== null) {
-    const openEnd = findTagOpenEnd(sanitized, openMatch.index);
-    if (openEnd < 0) break;
-    const attrs = sanitized.slice(openMatch.index + openMatch[0].length, openEnd);
-    // Skip self-closing `<script ... />` and `<script ... / >` tags.
-    if (attrs.trimEnd().endsWith("/")) {
-      scriptOpenRe.lastIndex = openEnd + 1;
+  // ── 2. Handle <script> tags on raw source (skip HTML comments outside <script>) ─
+  //    Mask extracted <script> bodies before scanning <template> blocks so JS/TS
+  //    string literals like `template: '<template>...</template>'` or
+  //    `'<!-- comment -->'` are never corrupted or misread as SFC markup.
+  const maskedChars = source.split("");
+  const maskRange = (start: number, end: number) => {
+    for (let i = start; i < end && i < maskedChars.length; i++) {
+      if (maskedChars[i] !== "\n") maskedChars[i] = " ";
+    }
+  };
+  let cursor = 0;
+  while (cursor < source.length) {
+    if (source.startsWith("<!--", cursor)) {
+      const commentEnd = source.indexOf("-->", cursor + 4);
+      const end = commentEnd >= 0 ? commentEnd + 3 : source.length;
+      maskRange(cursor, end);
+      cursor = end;
       continue;
     }
-
-    const closeRe = /<\/script\s*>/gi;
-    closeRe.lastIndex = openEnd + 1;
-    const closeMatch = closeRe.exec(sanitized);
-    if (!closeMatch) {
-      scriptOpenRe.lastIndex = openEnd + 1;
-      continue;
-    }
-
-    const content = sanitized.slice(openEnd + 1, closeMatch.index);
-    const matchStart = openMatch.index;
-    scriptOpenRe.lastIndex = closeMatch.index + closeMatch[0].length;
-
-    if (/\bsetup\b/i.test(attrs)) {
-      isSetup = true;
-    }
-
-    const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(attrs);
-    if (srcMatch?.[1]) {
-      scriptSrcs.push(srcMatch[1]);
-    }
-
-    const langMatch = /\blang=["']([^"']+)["']/i.exec(attrs);
-    if (langMatch?.[1]) {
-      const l = langMatch[1].toLowerCase();
-      if (l === "ts" || l === "typescript") {
-        detectedLang = "ts";
-        hasExplicitLang = true;
-      } else if (l === "tsx") {
-        detectedLang = "tsx";
-        hasExplicitLang = true;
-      } else if (l === "jsx" && (!hasExplicitLang || detectedLang === "js")) {
-        detectedLang = "jsx";
-        hasExplicitLang = true;
-      } else if (l === "js" && !hasExplicitLang) {
-        detectedLang = "js";
-        hasExplicitLang = true;
+    if (/^<script\b/i.test(source.slice(cursor, cursor + 8))) {
+      const openEnd = findTagOpenEnd(source, cursor);
+      if (openEnd < 0) break;
+      const attrs = source.slice(cursor + 7, openEnd);
+      // Skip self-closing `<script ... />` and `<script ... / >` tags.
+      if (attrs.trimEnd().endsWith("/")) {
+        maskRange(cursor, openEnd + 1);
+        cursor = openEnd + 1;
+        continue;
       }
+
+      const closeRe = /<\/script\s*>/gi;
+      closeRe.lastIndex = openEnd + 1;
+      const closeMatch = closeRe.exec(source);
+      if (!closeMatch) {
+        cursor = openEnd + 1;
+        continue;
+      }
+
+      const content = source.slice(openEnd + 1, closeMatch.index);
+      const matchStart = cursor;
+      const matchEnd = closeMatch.index + closeMatch[0].length;
+      maskRange(matchStart, matchEnd);
+      cursor = matchEnd;
+
+      if (/\bsetup\b/i.test(attrs)) {
+        isSetup = true;
+      }
+
+      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(attrs);
+      if (srcMatch?.[1]) {
+        scriptSrcs.push(srcMatch[1]);
+      }
+
+      const langMatch = /\blang=["']([^"']+)["']/i.exec(attrs);
+      if (langMatch?.[1]) {
+        const l = langMatch[1].toLowerCase();
+        if (l === "ts" || l === "typescript") {
+          detectedLang = "ts";
+          hasExplicitLang = true;
+        } else if (l === "tsx") {
+          detectedLang = "tsx";
+          hasExplicitLang = true;
+        } else if (l === "jsx" && (!hasExplicitLang || detectedLang === "js")) {
+          detectedLang = "jsx";
+          hasExplicitLang = true;
+        } else if (l === "js" && !hasExplicitLang) {
+          detectedLang = "js";
+          hasExplicitLang = true;
+        }
+      }
+
+      const precedingText = source.slice(0, matchStart);
+      const targetLineCount = precedingText.split("\n").length;
+      const currentLineCount = scriptContent.split("\n").length;
+
+      if (targetLineCount > currentLineCount) {
+        scriptContent += "\n".repeat(targetLineCount - currentLineCount);
+      } else if (scriptContent.length > 0 && !scriptContent.endsWith("\n") && content.length > 0) {
+        // Two <script> blocks on the same line must stay separated.
+        scriptContent += ";\n";
+      }
+
+      scriptContent += content;
+      hasScript = true;
+      continue;
     }
-
-    const precedingText = sanitized.slice(0, matchStart);
-    const targetLineCount = precedingText.split("\n").length;
-    const currentLineCount = scriptContent.split("\n").length;
-
-    if (targetLineCount > currentLineCount) {
-      scriptContent += "\n".repeat(targetLineCount - currentLineCount);
-    } else if (scriptContent.length > 0 && !scriptContent.endsWith("\n") && content.length > 0) {
-      // Two <script> blocks on the same line must stay separated.
-      scriptContent += ";\n";
-    }
-
-    scriptContent += content;
-    hasScript = true;
+    cursor++;
   }
 
   // ── 3. Extract potential component names from balanced <template> blocks ─
-  for (const templateContent of extractTopLevelTemplateBodies(sanitized)) {
+  //    Using maskedSource guarantees <script> bodies and HTML comments are ignored.
+  const maskedSource = maskedChars.join("");
+  for (const templateContent of extractTopLevelTemplateBodies(maskedSource)) {
     const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b/g;
     let tagMatch: RegExpExecArray | null;
     while ((tagMatch = tagRe.exec(templateContent)) !== null) {

@@ -607,8 +607,10 @@ export async function applyFixes(
   }
 
   const orderedFiles = [...findingsByFile.entries()].sort(([left], [right]) => {
-    const leftIsManifest = left === "package.json" || left.endsWith("/package.json");
-    const rightIsManifest = right === "package.json" || right.endsWith("/package.json");
+    const leftNorm = left.replace(/\\/g, "/");
+    const rightNorm = right.replace(/\\/g, "/");
+    const leftIsManifest = leftNorm === "package.json" || leftNorm.endsWith("/package.json");
+    const rightIsManifest = rightNorm === "package.json" || rightNorm.endsWith("/package.json");
     return Number(leftIsManifest) - Number(rightIsManifest);
   });
 

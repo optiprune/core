@@ -1,6 +1,50 @@
-import { AnalyzerPlugin } from "../types.js";
+import { AnalyzerPlugin, PluginAdapter } from "../types.js";
 import { t } from "../ast-utils.js";
+import { walkAst } from "../parser.js";
 import path from "pathe";
+
+const babelImportCache = new WeakMap<PluginAdapter, Map<string, boolean>>();
+
+function fileImportsBabel(adapter: PluginAdapter, fileId: string): boolean {
+  let cache = babelImportCache.get(adapter);
+  if (!cache) {
+    cache = new Map<string, boolean>();
+    babelImportCache.set(adapter, cache);
+  }
+  const cached = cache.get(fileId);
+  if (cached !== undefined) return cached;
+  const ast = adapter.getAst(fileId);
+  let found = false;
+  if (ast) {
+    walkAst(ast, (n: any) => {
+      if (found) return;
+      if (
+        (n.type === "ImportDeclaration" ||
+          n.type === "ExportNamedDeclaration" ||
+          n.type === "ExportAllDeclaration") &&
+        typeof n.source?.value === "string" &&
+        n.source.value.startsWith("@babel/")
+      ) {
+        found = true;
+        return;
+      }
+      if (n.type === "CallExpression") {
+        const isReq = n.callee?.type === "Identifier" && n.callee.name === "require";
+        const isDynImport = n.callee?.type === "Import";
+        const arg = n.arguments?.[0];
+        if (
+          (isReq || isDynImport) &&
+          typeof arg?.value === "string" &&
+          arg.value.startsWith("@babel/")
+        ) {
+          found = true;
+        }
+      }
+    });
+  }
+  cache.set(fileId, found);
+  return found;
+}
 
 const BABEL_CONFIG_FILES = [
   "babel.config.js",
@@ -285,23 +329,8 @@ export const BabelPlugin: AnalyzerPlugin = {
         }
       }
 
-      // 4. Only match Babel API calls when the file actually imports @babel/*
-      const deps = adapter.getAst(fileId);
-      const hasBabelImport = Boolean(
-        deps?.body?.some?.(
-          (stmt: any) =>
-            stmt?.type === "ImportDeclaration" &&
-            typeof stmt.source?.value === "string" &&
-            stmt.source.value.startsWith("@babel/"),
-        ) ||
-        deps?.program?.body?.some?.(
-          (stmt: any) =>
-            stmt?.type === "ImportDeclaration" &&
-            typeof stmt.source?.value === "string" &&
-            stmt.source.value.startsWith("@babel/"),
-        ),
-      );
-      if (!hasBabelImport) return;
+      // 4. Only match Babel API calls when the file imports/requires/@babel/* (cached once per file)
+      if (!fileImportsBabel(adapter, fileId)) return;
 
       // 4a. Detect @babel/core API usage (transformFileSync, transformSync, parseSync, etc.)
       if (t.isCallExpression(node)) {

@@ -147,14 +147,17 @@ function cleanForQuickJS(code: string): string {
 
 function applyStaticDefines(code: string): string {
   // Layer 4 receives source snippets rather than the bundler configuration.
-  // Preserve explicit define assignments when present and provide safe
-  // defaults for conventional compile-time tokens. This lets `TOKEN || ...`
-  // and `TOKEN ? ... : ...` execute instead of throwing ReferenceError.
-  return code.replace(/\b(__DEV__|DEV|PROD|VERSION)\b(?!\s*:)/g, (token) => {
-    if (token === "VERSION") return "__optiprune_define_VERSION";
-    if (token === "PROD") return "__optiprune_define_PROD";
-    return token === "__DEV__" ? "__optiprune_define___DEV__" : "__optiprune_define_DEV";
-  });
+  // Skip string literals, comments, and member accesses (e.g. `obj.VERSION`)
+  // so only standalone compile-time identifier references are rewritten.
+  return code.replace(
+    /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<!\.)\b(__DEV__|DEV|PROD|VERSION)\b(?!\s*:)/g,
+    (match, skipped, token) => {
+      if (skipped !== undefined) return skipped;
+      if (token === "VERSION") return "__optiprune_define_VERSION";
+      if (token === "PROD") return "__optiprune_define_PROD";
+      return token === "__DEV__" ? "__optiprune_define___DEV__" : "__optiprune_define_DEV";
+    },
+  );
 }
 
 type QuickJSSourceLoader = "ts" | "tsx" | "js" | "jsx";
@@ -1128,6 +1131,21 @@ async function verifyPathInWasmSandbox(
   timeoutMs = 50,
   memoryLimitMb = 16,
 ): Promise<ConcolicVerificationResult> {
+  // Erase TypeScript syntax BEFORE creating the QuickJS runtime or starting
+  // the execution timeout budget. Omit `format: "cjs"` so esbuild does not
+  // inject undeclared `exports`/`module` references into script mode.
+  let runnableCode = instrumentedCode;
+  try {
+    const transformed = await transform(instrumentedCode, {
+      loader: "ts",
+      target: "es2022",
+    });
+    runnableCode = transformed.code;
+  } catch {
+    // Fall back to raw instrumented code when it is already JS or a snippet
+    // that esbuild cannot parse in isolation.
+  }
+
   const startTime = performance.now();
   const runtime = quickJS.newRuntime();
   const context = runtime.newContext();
@@ -1169,18 +1187,6 @@ async function verifyPathInWasmSandbox(
       };
     }
     setupResult.value.dispose();
-    let runnableCode = instrumentedCode;
-    try {
-      const transformed = await transform(instrumentedCode, {
-        loader: "ts",
-        format: "cjs",
-        target: "es2022",
-      });
-      runnableCode = transformed.code;
-    } catch {
-      // Fall back to raw instrumented code when it is already JS or a snippet
-      // that esbuild cannot parse in isolation.
-    }
     const wrappedCode = `try { ${runnableCode} } catch (e) {
       globalThis.__PROVE_ERROR__ = e instanceof Error ? e.message : String(e);
     }`;

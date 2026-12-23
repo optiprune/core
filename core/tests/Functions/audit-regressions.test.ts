@@ -603,4 +603,104 @@ describe("audit regression fixes", () => {
     );
     expect(schema.properties.fix.oneOf[1].properties).toHaveProperty("force");
   });
+
+  it("handles ** inside brace expansions in globToRegExp", () => {
+    const matcher = globToRegExp("src/{a/**,b/*.ts}");
+    expect(matcher.test("src/a/deep/nested/file.js")).toBe(true);
+    expect(matcher.test("src/b/file.ts")).toBe(true);
+    expect(matcher.test("src/b/nested/file.ts")).toBe(false);
+    expect(matcher.test("src/c/file.ts")).toBe(false);
+  });
+
+  it("keeps HTML comment literals and <template> strings inside <script> untouched in Vue SFCs", () => {
+    const source = [
+      "<template><RealComp /></template>",
+      "<script>",
+      "const marker = '<!-- keep me -->';",
+      "const tpl = '<template><FakeFromScript /></template>';",
+      "export default { marker, tpl };",
+      "</script>",
+    ].join("\n");
+    const extracted = extractSfcScript(source, "src/Keep.vue");
+    expect(extracted.scriptContent).toContain("<!-- keep me -->");
+    expect(extracted.templateTags).toContain("RealComp");
+    expect(extracted.templateTags).not.toContain("FakeFromScript");
+  });
+
+  it("detects CJS/chained require() and dynamic import() in BabelPlugin and ESBuildPlugin", async () => {
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "optiprune-cjs-babel-esbuild-"));
+    try {
+      await fs.writeFile(
+        path.join(rootDir, "package.json"),
+        JSON.stringify({
+          dependencies: { "@babel/core": "^7.0.0", "@babel/traverse": "^7.0.0", esbuild: "^0.25.0" },
+        }),
+      );
+      const babelFile = path.join(rootDir, "src/b.cjs");
+      const esbuildFile = path.join(rootDir, "src/e.cjs");
+      const modules = new Map<string, ModuleRecord>([
+        [
+          babelFile,
+          parseModule(
+            'const traverse = require("@babel/traverse");\ntraverse({}, {});\n',
+            babelFile,
+          ),
+        ],
+        [
+          esbuildFile,
+          parseModule(
+            'require("esbuild").build({ entryPoints: ["src/b.cjs"] });\n',
+            esbuildFile,
+          ),
+        ],
+      ]);
+      const context: AnalysisContext = {
+        options: {
+          ...DEFAULT_CONFIG,
+          rootDir,
+          entry: [],
+          extensions: [...DEFAULT_CONFIG.extensions],
+          ignore: [],
+          ignoreDependencies: [],
+          packageIgnoreDependencies: new Map(),
+          externalContracts: [],
+          pathAliases: new Map(),
+          packageImports: new Map(),
+          layers: { ...DEFAULT_CONFIG.layers },
+          rules: { ...DEFAULT_CONFIG.rules },
+          plugins: { ...DEFAULT_CONFIG.plugins },
+          workspaceGlobs: [],
+          projectPatterns: [],
+          unreachableFileIgnorePatterns: [],
+          protectedExportPatterns: [],
+          frameworks: [],
+        },
+        modules,
+        entryPoints: new Set(),
+        reachable: new Set(),
+        maybeReachable: new Set(),
+        components: [],
+        usedExports: new Set(),
+        usedPackages: new Set(),
+        enabledPlugins: new Set(),
+        usedExportConfidence: new Map(),
+        semanticConfigMembers: new Set(),
+        runtimeUsedMembers: new Set(),
+        usedMembers: new Set(),
+        runtimeUsedFiles: new Set(),
+      } as AnalysisContext;
+
+      const engine = new PluginEngine();
+      engine.register(BabelPlugin);
+      engine.register(ESBuildPlugin);
+      await engine.run(context);
+
+      expect(context.usedPackages.has("@babel/traverse")).toBe(true);
+      expect(context.usedPackages.has("esbuild")).toBe(true);
+      expect(context.reachable.has(babelFile)).toBe(true);
+      expect(context.reachable.has(esbuildFile)).toBe(true);
+    } finally {
+      await fs.rm(rootDir, { recursive: true, force: true });
+    }
+  });
 });

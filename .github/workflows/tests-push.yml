@@ -2,6 +2,7 @@ name: Test on push
 
 on:
   push:
+    branches: [main, experimental]
   workflow_dispatch:
     inputs:
       debug:

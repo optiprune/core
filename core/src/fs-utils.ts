@@ -142,29 +142,14 @@ function escapeRegex(value: string): string {
  * 2. Handles ** correctly for recursive directory matching.
  * 3. Normalizes trailing slashes to match both files and directories.
  */
-export function globToRegExp(pattern: string): RegExp {
-  let p = pattern.replace(/\\/g, "/");
-
-  // Standard glob behavior:
-  // 1. If it contains no slash (other than a trailing one), it matches anywhere.
-  // 2. A trailing slash means it must be a directory.
-  const hasInternalSlash = p.replace(/\/$/, "").includes("/");
-  const isNameOnly = !hasInternalSlash;
-
-  let source = "^";
-
-  if (isNameOnly) {
-    source += "(?:.*/)?";
-  }
-
-  const cleanPattern = p.replace(/\/$/, "");
-
-  for (let index = 0; index < cleanPattern.length; index += 1) {
-    const char = cleanPattern[index];
-    const next = cleanPattern[index + 1];
+function globBodyToRegExp(pattern: string): string {
+  let source = "";
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index];
+    const next = pattern[index + 1];
 
     if (char === "*" && next === "*") {
-      const after = cleanPattern[index + 2];
+      const after = pattern[index + 2];
       if (after === "/") {
         source += "(?:.*/)?";
         index += 2;
@@ -177,17 +162,32 @@ export function globToRegExp(pattern: string): RegExp {
     } else if (char === "?") {
       source += "[^/]";
     } else if (char === "{") {
-      const closeIndex = cleanPattern.indexOf("}", index + 1);
+      // Match balanced braces so nested brace groups also work cleanly.
+      let depth = 1;
+      let closeIndex = -1;
+      for (let cursor = index + 1; cursor < pattern.length; cursor += 1) {
+        if (pattern[cursor] === "{") depth += 1;
+        else if (pattern[cursor] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            closeIndex = cursor;
+            break;
+          }
+        }
+      }
       if (closeIndex > index + 1) {
-        const alternatives = cleanPattern
-          .slice(index + 1, closeIndex)
-          .split(",")
-          .map((alt) =>
-            alt
-              .replace(/\*\*/g, ".*")
-              .replace(/[|\\{}()[\]^$+?.]/g, (ch) => (ch === "?" ? "[^/]" : `\\${ch}`))
-              .replace(/\*/g, "[^/]*"),
-          );
+        const alternatives: string[] = [];
+        let segStart = index + 1;
+        let segDepth = 0;
+        for (let cursor = index + 1; cursor <= closeIndex; cursor += 1) {
+          const ch = pattern[cursor];
+          if (ch === "{") segDepth += 1;
+          else if (ch === "}" && cursor < closeIndex) segDepth -= 1;
+          else if ((ch === "," && segDepth === 0) || cursor === closeIndex) {
+            alternatives.push(globBodyToRegExp(pattern.slice(segStart, cursor)));
+            segStart = cursor + 1;
+          }
+        }
         source += `(?:${alternatives.join("|")})`;
         index = closeIndex;
       } else {
@@ -197,10 +197,20 @@ export function globToRegExp(pattern: string): RegExp {
       source += escapeRegex(char ?? "");
     }
   }
+  return source;
+}
 
-  // Match the file/directory itself OR anything inside it if it's a directory
-  source += "(?:/.*)?$";
+export function globToRegExp(pattern: string): RegExp {
+  const p = pattern.replace(/\\/g, "/");
 
+  // Standard glob behavior:
+  // 1. If it contains no slash (other than a trailing one), it matches anywhere.
+  // 2. A trailing slash means it must be a directory.
+  const hasInternalSlash = p.replace(/\/$/, "").includes("/");
+  const isNameOnly = !hasInternalSlash;
+  const cleanPattern = p.replace(/\/$/, "");
+
+  const source = `^${isNameOnly ? "(?:.*/)?" : ""}${globBodyToRegExp(cleanPattern)}(?:/.*)?$`;
   return new RegExp(source);
 }
 
