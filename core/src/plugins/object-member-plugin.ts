@@ -73,7 +73,11 @@ function isExternalConfigContract(fileId: string, objectName: string): boolean {
   if (/(?:^|\/)(?:config|configs|configuration)(?:\/|$)/i.test(normalized)) return true;
   if (/(?:^|\/)[^/]+\.config(?:\.[cm]?[jt]sx?)?$/i.test(normalized)) return true;
   if (basename.startsWith("stylelint.config.")) return true;
-  if (normalized.includes("/.storybook/") && basename.startsWith("preview.")) return true;
+  if (
+    normalized.includes("/.storybook/") &&
+    (basename.startsWith("preview.") || basename.startsWith("main."))
+  )
+    return true;
   if (objectName === "metadata" && /(?:^|\/)app\/layout\.[cm]?[jt]sx?$/.test(normalized))
     return true;
   return false;

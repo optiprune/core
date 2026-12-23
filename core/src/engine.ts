@@ -155,17 +155,19 @@ export class PluginEngine {
                     : normalizedRoot === normalizedCoreRoot ||
                       normalizedRoot.startsWith(`${normalizedCoreRoot}/`) ||
                       normalizedCoreRoot.startsWith(`${normalizedRoot}/`);
-                const sourceModule = isAnalyzingSelf
-                  ? [...context.modules.values()].find((candidate) => {
-                      const normalized = candidate.id.replace(/\\/g, "/");
-                      return (
-                        normalized.endsWith(`/src/plugins/${stem}.ts`) ||
-                        normalized.endsWith(`/src/plugins/${stem}.js`) ||
-                        normalized.endsWith(`/plugins/${stem}.ts`) ||
-                        normalized.endsWith(`/plugins/${stem}.js`)
-                      );
-                    })
-                  : undefined;
+                const sourceModule = [...context.modules.values()].find((candidate) => {
+                  const normalized = candidate.id.replace(/\\/g, "/");
+                  const matchesPath =
+                    normalized.endsWith(`/src/plugins/${stem}.ts`) ||
+                    normalized.endsWith(`/src/plugins/${stem}.js`) ||
+                    normalized.endsWith(`/plugins/${stem}.ts`) ||
+                    normalized.endsWith(`/plugins/${stem}.js`);
+                  if (!matchesPath) return false;
+                  if (isAnalyzingSelf) return true;
+                  return candidate.exports.some((exp) =>
+                    sourceExportNames.includes(exp.exportedAs),
+                  );
+                });
                 if (sourceModule) {
                   // A computed import from the plugin registry is a concrete
                   // runtime edge even though the static graph cannot connect
