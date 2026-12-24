@@ -2,8 +2,9 @@ import { getQuickJS, QuickJSContext, QuickJSHandle, QuickJSRuntime } from "quick
 import { transform } from "esbuild";
 import type { AnalysisContext, Finding, ConcolicVerificationResult } from "./types.js";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import path from "pathe";
-import { resolveConcreteSpecifier } from "./graph.js";
+import { calculateComponentReachability, resolveConcreteSpecifier } from "./graph.js";
 
 /**
  * Layer 4: Proof Asserter Engine
@@ -66,6 +67,11 @@ export async function analyzeLayer4(context: AnalysisContext): Promise<Finding[]
       });
     }
   }
+
+  // Layer 4 can remove static dynamic-pattern siblings from maybeReachable
+  // after the initial graph/component calculation. Refresh the component
+  // summaries so unreachable-file reporting observes those concrete results.
+  calculateComponentReachability(context.components, context.reachable, context.maybeReachable);
 
   return findings;
 }
@@ -141,14 +147,17 @@ function cleanForQuickJS(code: string): string {
 
 function applyStaticDefines(code: string): string {
   // Layer 4 receives source snippets rather than the bundler configuration.
-  // Preserve explicit define assignments when present and provide safe
-  // defaults for conventional compile-time tokens. This lets `TOKEN || ...`
-  // and `TOKEN ? ... : ...` execute instead of throwing ReferenceError.
-  return code.replace(/\\b(__DEV__|DEV|PROD|VERSION)\\b(?!\\s*:)/g, (token) => {
-    if (token === "VERSION") return "__optiprune_define_VERSION";
-    if (token === "PROD") return "__optiprune_define_PROD";
-    return token === "__DEV__" ? "__optiprune_define___DEV__" : "__optiprune_define_DEV";
-  });
+  // Skip string literals, comments, and member accesses (e.g. `obj.VERSION`)
+  // so only standalone compile-time identifier references are rewritten.
+  return code.replace(
+    /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\/\/[^\n]*|\/\*[\s\S]*?\*\/)|(?<!\.)\b(__DEV__|DEV|PROD|VERSION)\b(?!\s*:)/g,
+    (match, skipped, token) => {
+      if (skipped !== undefined) return skipped;
+      if (token === "VERSION") return "__optiprune_define_VERSION";
+      if (token === "PROD") return "__optiprune_define_PROD";
+      return token === "__DEV__" ? "__optiprune_define___DEV__" : "__optiprune_define_DEV";
+    },
+  );
 }
 
 type QuickJSSourceLoader = "ts" | "tsx" | "js" | "jsx";
@@ -304,6 +313,11 @@ async function resolveDynamicImports(
 
       try {
         runtime.setMemoryLimit(context.options.layers.isolateMemoryLimitMb * 1024 * 1024);
+        const timeoutMs = context.options.layers.smtTimeoutMs;
+        if (timeoutMs > 0) {
+          const deadline = Date.now() + Math.max(timeoutMs, 250);
+          runtime.setInterruptHandler(() => Date.now() > deadline);
+        }
 
         // Setup explicit runtime mocks first, then install the catch-all scope
         // that safely absorbs additional, unknown globals from application code.
@@ -701,17 +715,31 @@ function setupQuickJSMocks(
   // resolve to the mock implementations via the global scope.
   const urlMock = vm.newObject();
   const pathToFileURLFn = vm.newFunction("pathToFileURL", (arg: QuickJSHandle) => {
-    const p = vm.dump(arg);
+    const p = String(vm.dump(arg));
+    let href: string;
+    try {
+      href = pathToFileURL(p).href;
+    } catch {
+      href = /^[A-Za-z]:[\\/]/.test(p) ? `file:///${p.replace(/\\/g, "/")}` : `file://${p}`;
+    }
     const obj = vm.newObject();
-    const hrefValue = vm.newString(`file://${p}`);
+    const hrefValue = vm.newString(href);
     vm.setProp(obj, "href", hrefValue);
     hrefValue.dispose();
     return obj;
   });
   const fileURLToPathFn = vm.newFunction("fileURLToPath", (arg: QuickJSHandle) => {
     const urlStr = vm.dump(arg);
-    const p =
-      typeof urlStr === "string" && urlStr.startsWith("file://") ? urlStr.slice(7) : String(urlStr);
+    let p: string;
+    if (typeof urlStr === "string" && urlStr.startsWith("file://")) {
+      try {
+        p = fileURLToPath(urlStr);
+      } catch {
+        p = urlStr.slice(7);
+      }
+    } else {
+      p = String(urlStr);
+    }
     return vm.newString(p);
   });
   vm.setProp(urlMock, "pathToFileURL", pathToFileURLFn);
@@ -833,7 +861,7 @@ function setupQuickJSMocks(
     const globRegex = globPatternToRegExp(normalized);
     const matches: string[] = [];
     for (const id of context.modules.keys()) {
-      const rel = path.relative(baseDir, id).replaceAll("\\\\", "/");
+      const rel = path.relative(baseDir, id).replaceAll("\\", "/");
       if (
         (!recursive && rel.includes("/")) ||
         (regex ? regex.test(`./${rel}`) : globRegex.test(rel))
@@ -957,7 +985,7 @@ function globPatternToRegExp(pattern: string): RegExp {
       source += "[^/]";
       continue;
     }
-    source += /[.+^${}()|[\]\\]/.test(ch) ? `\\\\${ch}` : ch;
+    source += /[.+^${}()|[\]\\]/.test(ch) ? `\\${ch}` : ch;
   }
   return new RegExp(`${source}$`);
 }
@@ -980,7 +1008,11 @@ function resolveAndMarkTarget(
 
   let cleanSpecifier = specifier;
   if (specifier.startsWith("file://")) {
-    cleanSpecifier = specifier.slice(7);
+    try {
+      cleanSpecifier = fileURLToPath(specifier);
+    } catch {
+      cleanSpecifier = specifier.slice(7);
+    }
   }
 
   const sourceDir = path.dirname(sourceFile);
@@ -1053,15 +1085,22 @@ function resolveAndMarkTarget(
     // important when the graph could not infer a candidate from the symbolic
     // pattern alone (for example, when `suffix` is assigned at runtime).
     const sourceModule = context.modules.get(sourceFile);
-    const dynamicEdge = sourceModule?.edges.find(
-      (edge) =>
-        (edge.kind === "dynamic-pattern" || edge.kind === "unknown-dynamic") &&
-        (!candidate ||
-          (edge.location?.start.line === candidate.line &&
-            edge.location?.start.column === candidate.column)),
+    const dynamicEdges = sourceModule?.edges.filter(
+      (edge) => edge.kind === "dynamic-pattern" || edge.kind === "unknown-dynamic",
     );
+    const dynamicEdge = candidate
+      ? (dynamicEdges?.find(
+          (edge) =>
+            edge.location?.start.line === candidate.line &&
+            edge.location?.start.column === candidate.column,
+        ) ?? dynamicEdges?.find((edge) => edge.location?.start.line === candidate.line))
+      : dynamicEdges?.[0];
     if (dynamicEdge) {
       dynamicEdge.resolution = "resolved";
+      dynamicEdge.runtimeTargets ??= [];
+      if (!dynamicEdge.runtimeTargets.includes(targetModule.id)) {
+        dynamicEdge.runtimeTargets.push(targetModule.id);
+      }
       // A runtime observation is stronger than the pre-Layer-4 glob estimate.
       // Do not leave sibling candidates maybe-reachable after resolving one
       // concrete import; that suppresses genuine unreachable-file findings.
@@ -1092,6 +1131,21 @@ async function verifyPathInWasmSandbox(
   timeoutMs = 50,
   memoryLimitMb = 16,
 ): Promise<ConcolicVerificationResult> {
+  // Erase TypeScript syntax BEFORE creating the QuickJS runtime or starting
+  // the execution timeout budget. Omit `format: "cjs"` so esbuild does not
+  // inject undeclared `exports`/`module` references into script mode.
+  let runnableCode = instrumentedCode;
+  try {
+    const transformed = await transform(instrumentedCode, {
+      loader: "ts",
+      target: "es2022",
+    });
+    runnableCode = transformed.code;
+  } catch {
+    // Fall back to raw instrumented code when it is already JS or a snippet
+    // that esbuild cannot parse in isolation.
+  }
+
   const startTime = performance.now();
   const runtime = quickJS.newRuntime();
   const context = runtime.newContext();
@@ -1114,6 +1168,7 @@ async function verifyPathInWasmSandbox(
         traceBranch: (f, l, hit) => { if (hit) globalThis.__PROVE_REACHED__ = true; },
         traceFunction: () => {},
         traceCall: () => {},
+        traceAndExecuteCall: (_f, _l, fn, args) => (typeof fn === "function" ? fn(...(args || [])) : undefined),
         init: () => {}
       };
       const seeds = ${JSON.stringify(seedInput)};
@@ -1132,7 +1187,7 @@ async function verifyPathInWasmSandbox(
       };
     }
     setupResult.value.dispose();
-    const wrappedCode = `try { ${instrumentedCode} } catch (e) {
+    const wrappedCode = `try { ${runnableCode} } catch (e) {
       globalThis.__PROVE_ERROR__ = e instanceof Error ? e.message : String(e);
     }`;
     const evalResult = context.evalCode(wrappedCode);
@@ -1146,7 +1201,7 @@ async function verifyPathInWasmSandbox(
         logs: [String(error)],
       };
     }
-    evalResult.dispose();
+    evalResult.value.dispose();
 
     const globalHandle = context.global;
     const reachedHandle = context.getProp(globalHandle, "__PROVE_REACHED__");

@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { compileGlobs, matchesAnyGlob } from "./fs-utils.js";
 import { resolveLocalSpecifier } from "./fs-utils.js";
 import { ObjectMemberPlugin } from "./plugins/object-member-plugin.js";
-import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import { parsePluginJson } from "./json-utils.js";
+import { packageRoot } from "./plugin-utils.js";
 
 // ── Verbose debug helper ────────────────────────────────────────────────────
 // All engine-level debug messages go to stderr so they never pollute JSON /
@@ -16,29 +17,47 @@ import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 function dbg(verbose: boolean | undefined, msg: string): void {
   if (verbose) console.error(msg);
 }
-function stripBom(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
 
-/** JSONC is the native format of tsconfig/jsconfig files. */
-function isJsoncConfig(filename: string): boolean {
-  const base = filename.replace(/\\/g, "/").split("/").pop() ?? "";
+const OPTIPRUNE_CORE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const OPTIPRUNE_PACKAGE_ROOT = path.resolve(OPTIPRUNE_CORE_DIR, "..");
+
+function isAnalyzerPlugin(value: unknown): value is AnalyzerPlugin {
+  if (!value || typeof value !== "object") return false;
+  const candidate = value as Partial<AnalyzerPlugin>;
   return (
-    base.endsWith(".jsonc") ||
-    /^tsconfig(?:\.[^/]+)?\.json$/.test(base) ||
-    /^jsconfig(?:\.[^/]+)?\.json$/.test(base)
+    typeof candidate.name === "string" &&
+    typeof candidate.version === "string" &&
+    !!candidate.lifecycle &&
+    typeof candidate.lifecycle === "object"
   );
 }
 
-function parsePluginJson(content: string, filename: string): unknown {
-  const text = stripBom(content);
-  if (!isJsoncConfig(filename)) return JSON.parse(text);
-  const errors: ParseError[] = [];
-  const value = parseJsonc(text, errors, { allowTrailingComma: true });
-  if (errors.length > 0) {
-    throw new Error(`Invalid JSONC in ${filename}`);
+/** Select a plugin export without allowing unrelated exports to win by order. */
+export function selectPluginExport(module: Record<string, unknown>): {
+  plugin: AnalyzerPlugin;
+  exportName: string;
+} {
+  const defaultExport = module.default;
+  if (isAnalyzerPlugin(defaultExport)) {
+    return { plugin: defaultExport, exportName: "default" };
   }
-  return value ?? null;
+
+  const explicitPlugin = module.plugin;
+  if (isAnalyzerPlugin(explicitPlugin)) {
+    return { plugin: explicitPlugin, exportName: "plugin" };
+  }
+
+  const candidates = Object.entries(module).filter(
+    ([name, value]) => name !== "default" && isAnalyzerPlugin(value),
+  );
+  if (candidates.length === 1) {
+    const [exportName, plugin] = candidates[0]!;
+    return { plugin: plugin as AnalyzerPlugin, exportName };
+  }
+  if (candidates.length > 1) {
+    throw new Error(`Ambiguous plugin exports: ${candidates.map(([name]) => name).join(", ")}`);
+  }
+  throw new Error("No valid AnalyzerPlugin export found");
 }
 
 function safeResolve(rootDir: string, targetPath: string): string | null {
@@ -46,8 +65,13 @@ function safeResolve(rootDir: string, targetPath: string): string | null {
   const resolved = path.resolve(rootDir, targetPath);
   const relative = path.relative(rootDir, resolved);
 
-  // If the path starts with '..' or points to a different root, it escaped rootDir
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+  // If the path starts with '..' segment or points to a different root, it escaped rootDir
+  if (
+    relative === ".." ||
+    relative.startsWith("../") ||
+    relative.startsWith("..\\") ||
+    path.isAbsolute(relative)
+  ) {
     return null;
   }
   return resolved;
@@ -98,11 +122,19 @@ export class PluginEngine {
           try {
             const pluginPath = pathToFileURL(path.join(pluginsDir, file)).href;
             const module = await import(pluginPath);
-            const keys = Object.keys(module);
-            const firstKey = keys[0];
-            const plugin = module.default || (firstKey ? (module as any)[firstKey] : null);
+            const { plugin, exportName } = selectPluginExport(module as Record<string, unknown>);
+            // ESM/TypeScript interop can expose the same object through both a
+            // named export and `default`; retain every alias for graph marks.
+            const sourceExportNames = [
+              ...new Set(
+                Object.entries(module)
+                  .filter(([, value]) => value === plugin)
+                  .map(([name]) => name),
+              ),
+              exportName,
+            ];
 
-            if (plugin && typeof plugin === "object") {
+            if (plugin) {
               // These property reads are the real dynamic registry contract.
               // Forward the observed reads to the analysis graph rather than
               // suppressing object-member diagnostics by path or name.
@@ -113,16 +145,30 @@ export class PluginEngine {
               if (pluginName && pluginLifecycle) {
                 const stem = file.replace(/\.(?:[cm]?js|ts)$/i, "");
                 this.pluginFileStems.set(plugin, stem);
+                const normalizedRoot = path.resolve(context.options.rootDir).replace(/\\/g, "/");
+                const normalizedCoreRoot = OPTIPRUNE_PACKAGE_ROOT.replace(/\\/g, "/");
+                const isAnalyzingSelf =
+                  process.platform === "win32"
+                    ? normalizedRoot.toLowerCase() === normalizedCoreRoot.toLowerCase() ||
+                      normalizedRoot.toLowerCase().startsWith(`${normalizedCoreRoot.toLowerCase()}/`) ||
+                      normalizedCoreRoot.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)
+                    : normalizedRoot === normalizedCoreRoot ||
+                      normalizedRoot.startsWith(`${normalizedCoreRoot}/`) ||
+                      normalizedCoreRoot.startsWith(`${normalizedRoot}/`);
                 const sourceModule = [...context.modules.values()].find((candidate) => {
                   const normalized = candidate.id.replace(/\\/g, "/");
-                  return (
+                  const matchesPath =
                     normalized.endsWith(`/src/plugins/${stem}.ts`) ||
                     normalized.endsWith(`/src/plugins/${stem}.js`) ||
                     normalized.endsWith(`/plugins/${stem}.ts`) ||
-                    normalized.endsWith(`/plugins/${stem}.js`)
+                    normalized.endsWith(`/plugins/${stem}.js`);
+                  if (!matchesPath) return false;
+                  if (isAnalyzingSelf) return true;
+                  return candidate.exports.some((exp) =>
+                    sourceExportNames.includes(exp.exportedAs),
                   );
                 });
-                if (sourceModule && firstKey) {
+                if (sourceModule) {
                   // A computed import from the plugin registry is a concrete
                   // runtime edge even though the static graph cannot connect
                   // `readdir()` to each individual plugin file. Preserve that
@@ -130,14 +176,19 @@ export class PluginEngine {
                   // cannot hide the remaining dynamically loaded plugins.
                   context.reachable?.add(sourceModule.id);
                   context.runtimeUsedFiles?.add(sourceModule.id);
-                  context.usedExports?.add(`${sourceModule.id}:${firstKey}`);
-                  context.usedExports?.add(`${sourceModule.id}:default`);
-                  for (const memberName of ["name", "version", "detect", "lifecycle"]) {
-                    if (memberName === "version" && pluginVersion === undefined) continue;
-                    if (memberName === "detect" && pluginDetect === undefined) continue;
-                    if (memberName === "lifecycle" && pluginLifecycle === undefined) continue;
-                    context.runtimeUsedMembers?.add(`${sourceModule.id}:${firstKey}:${memberName}`);
-                    context.usedMembers.add(`${sourceModule.id}:${firstKey}:${memberName}`);
+                  for (const sourceExportName of sourceExportNames) {
+                    context.usedExports?.add(`${sourceModule.id}:${sourceExportName}`);
+                    for (const memberName of ["name", "version", "detect", "lifecycle"]) {
+                      if (memberName === "version" && pluginVersion === undefined) continue;
+                      if (memberName === "detect" && pluginDetect === undefined) continue;
+                      if (memberName === "lifecycle" && pluginLifecycle === undefined) continue;
+                      context.runtimeUsedMembers?.add(
+                        `${sourceModule.id}:${sourceExportName}:${memberName}`,
+                      );
+                      context.usedMembers.add(
+                        `${sourceModule.id}:${sourceExportName}:${memberName}`,
+                      );
+                    }
                   }
                 }
                 if (registerPlugins) this.register(plugin);
@@ -286,10 +337,13 @@ export class PluginEngine {
       }
     }
 
+    // Recompile ignore globs after onProjectInit so plugin-contributed ignores take effect immediately.
+    const activeIgnorePatterns = compileGlobs(context.options?.ignore ?? []);
+
     const pendingPluginHooks: Promise<void>[] = [];
     for (const module of context.modules.values()) {
       // Check ignore list resolved from options (including plugin config updates)
-      if (matchesAnyGlob(module.id, compiledIgnorePatterns, context.options?.rootDir)) {
+      if (matchesAnyGlob(module.id, activeIgnorePatterns, context.options?.rootDir)) {
         continue;
       }
 
@@ -376,7 +430,21 @@ export class PluginEngine {
 
   createAdapter(context: AnalysisContext): PluginAdapter {
     let projectFiles: Promise<string[]> | undefined;
+    let projectFilesKey = "";
+    const globResults = new Map<string, Promise<string[]>>();
+    const discoveryKey = (): string =>
+      [
+        context.options.rootDir,
+        context.options.ignoreTests ? "tests" : "all",
+        ...(context.options.ignore ?? []).map((pattern) => pattern.replace(/\\/g, "/")).sort(),
+      ].join("\u0000");
     const discoverProjectFiles = async (): Promise<string[]> => {
+      const key = discoveryKey();
+      if (key !== projectFilesKey) {
+        projectFilesKey = key;
+        projectFiles = undefined;
+        globResults.clear();
+      }
       if (!projectFiles) {
         projectFiles = (async () => {
           const ignoredDirectories = new Set([
@@ -392,6 +460,7 @@ export class PluginEngine {
               ? ["test", "tests", "fixtures", "__tests__", "__mocks__"]
               : []),
           ]);
+          const ignoreMatchers = compileGlobs(context.options.ignore ?? []);
           const files: string[] = [];
           const visit = async (directory: string): Promise<void> => {
             let entries;
@@ -401,17 +470,16 @@ export class PluginEngine {
               return;
             }
             for (const entry of entries) {
+              const fullPath = path.join(directory, entry.name);
+              const relative = path.relative(context.options.rootDir, fullPath).replace(/\\/g, "/");
               if (entry.isDirectory()) {
-                if (!ignoredDirectories.has(entry.name))
-                  await visit(path.join(directory, entry.name));
+                if (!ignoredDirectories.has(entry.name) && !matchesAnyGlob(relative, ignoreMatchers)) {
+                  await visit(fullPath);
+                }
                 continue;
               }
-              if (entry.isFile()) {
-                files.push(
-                  path
-                    .relative(context.options.rootDir, path.join(directory, entry.name))
-                    .replace(/\\/g, "/"),
-                );
+              if (entry.isFile() && !matchesAnyGlob(relative, ignoreMatchers)) {
+                files.push(relative);
               }
             }
           };
@@ -472,6 +540,7 @@ export class PluginEngine {
             if (!isReExportEdge && !isLocalImportReExport) continue;
             const targetIds = edge.target ? [edge.target] : [];
             for (const targetId of targetIds) {
+              if (edge.kind === "export-all" && current.name === "default") continue;
               if (
                 edge.kind === "export-all" ||
                 edge.importedNames.includes("*") ||
@@ -527,7 +596,7 @@ export class PluginEngine {
         if (!safePath) return null;
         try {
           const content = await fs.readFile(safePath, "utf8");
-          return parsePluginJson(content, filename);
+          return parsePluginJson(content);
         } catch {
           return null;
         }
@@ -556,8 +625,19 @@ export class PluginEngine {
         return (await discoverProjectFiles()).filter((file) => names.has(path.basename(file)));
       },
       findFilesByGlob: async (patterns) => {
-        const matchers = compileGlobs(patterns);
-        return (await discoverProjectFiles()).filter((file) => matchesAnyGlob(file, matchers));
+        const key = `${discoveryKey()}\u0000${patterns
+          .map((pattern) => pattern.replace(/\\/g, "/"))
+          .sort()
+          .join("\u0000")}`;
+        let result = globResults.get(key);
+        if (!result) {
+          const matchers = compileGlobs(patterns);
+          result = discoverProjectFiles().then((files) =>
+            files.filter((file) => matchesAnyGlob(file, matchers)),
+          );
+          globResults.set(key, result);
+        }
+        return result;
       },
       emitFinding: (finding: Omit<Finding, "rule"> & { rule?: string }) => {
         this.findings.push({
@@ -581,7 +661,9 @@ export class PluginEngine {
       markRelativeFileAsUsed: (sourceFileId, referencedPath) => {
         if (
           !referencedPath ||
-          (!referencedPath.startsWith(".") && !referencedPath.startsWith("/"))
+          (!referencedPath.startsWith(".") &&
+            !referencedPath.startsWith("/") &&
+            !/^[A-Za-z]:[\\/]/.test(referencedPath))
         ) {
           return;
         }
@@ -624,7 +706,8 @@ export class PluginEngine {
         );
       },
       markPackageAsUsed: (packageName) => {
-        context.usedPackages?.add(packageName);
+        if (typeof packageName !== "string" || !packageName) return;
+        context.usedPackages?.add(packageRoot(packageName));
       },
       markMissingDevDependency: (packageName, file, message) => {
         this.findings.push({
@@ -656,7 +739,12 @@ export class PluginEngine {
             path.isAbsolute(pattern) ? pattern : path.resolve(context.options.rootDir, pattern),
           );
         context.options.entry = Array.from(new Set([...context.options.entry, ...normalized]));
-        for (const entry of normalized) context.entryPoints?.add(entry);
+        for (const entry of normalized) {
+          // Do not pollute entryPoints with unexpanded glob patterns.
+          if (!/[*?[\]{}]/.test(entry)) {
+            context.entryPoints?.add(entry);
+          }
+        }
       },
       addIgnorePatterns: (patterns) => {
         const validPatterns = patterns.filter(

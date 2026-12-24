@@ -23,7 +23,15 @@ const VITE_CORE_PACKAGES = [
   "@vitejs/plugin-legacy",
 ];
 
-const pendingViteGlobPatterns = new Set<string>();
+const pendingViteGlobPatternsByAdapter = new WeakMap<PluginAdapter, Set<string>>();
+function viteGlobPatterns(adapter: PluginAdapter): Set<string> {
+  let patterns = pendingViteGlobPatternsByAdapter.get(adapter);
+  if (!patterns) {
+    patterns = new Set<string>();
+    pendingViteGlobPatternsByAdapter.set(adapter, patterns);
+  }
+  return patterns;
+}
 
 function isImportMetaGlobCall(node: any): boolean {
   if (!t.isCallExpression(node) || !t.isMemberExpression(node.callee)) return false;
@@ -167,7 +175,7 @@ export const VitePlugin: AnalyzerPlugin = {
 
   lifecycle: {
     onProjectInit: async (adapter) => {
-      pendingViteGlobPatterns.clear();
+      viteGlobPatterns(adapter).clear();
       const pkg = await adapter.readJson("package.json");
       const allDeps = {
         ...pkg?.dependencies,
@@ -262,7 +270,7 @@ export const VitePlugin: AnalyzerPlugin = {
             pattern,
             adapter.getConfig().rootDir,
           );
-          if (projectRelativePattern) pendingViteGlobPatterns.add(projectRelativePattern);
+          if (projectRelativePattern) viteGlobPatterns(adapter).add(projectRelativePattern);
         }
         adapter.markPackageAsUsed("vite");
       }
@@ -397,9 +405,10 @@ export const VitePlugin: AnalyzerPlugin = {
     },
 
     onAnalysisComplete: async (adapter) => {
-      if (pendingViteGlobPatterns.size === 0) return;
+      const patterns = viteGlobPatterns(adapter);
+      if (patterns.size === 0) return;
       const rootDir = adapter.getConfig().rootDir;
-      const matchedFiles = await adapter.findFilesByGlob([...pendingViteGlobPatterns]);
+      const matchedFiles = await adapter.findFilesByGlob([...patterns]);
       for (const file of matchedFiles) {
         const fileId = path.resolve(rootDir, file);
         adapter.markAsUsed(fileId);

@@ -80,6 +80,8 @@ export interface DependencyEdge {
   /** Local bindings in the same order as importedNames (e.g. `x as y` -> `y`). */
   importedLocals?: string[];
   dynamicPattern?: DynamicPattern;
+  /** Concrete files observed by Layer 4 for a dynamic import edge. */
+  runtimeTargets?: string[];
   dynamicExpression?: string | undefined;
   resolution: "resolved" | "unresolved" | "external" | "unknown";
   isTypeOnly?: boolean;
@@ -262,6 +264,8 @@ export interface AnalyzerOptions {
   fix?: boolean | FixConfig;
   /** Reuse cache entries across Core or plugin version updates. */
   stopNewCacheOnUpdate?: boolean;
+  /** Maximum parser workers; defaults to a conservative adaptive limit. */
+  maxWorkers?: number;
   cacheFrom?: string;
   cacheTo?: string;
 }
@@ -331,6 +335,7 @@ export interface Config {
   ignoreTests?: boolean;
   /** Ignore dynamic import patterns and unknown dynamic imports for reachability. */
   ignoreUnknownImport?: boolean;
+  schemaEnums?: Record<string, string[]>;
   failOn?: FailOn;
   /** @deprecated Use `output` instead. */
   json?: boolean;
@@ -347,12 +352,18 @@ export interface Config {
   fix?: boolean | FixConfig;
   /** Reuse cache entries across Core or plugin version updates. */
   stopNewCacheOnUpdate?: boolean;
+  /** Maximum parser workers; defaults to a conservative adaptive limit. */
+  maxWorkers?: number;
+  cacheFrom?: string;
+  cacheTo?: string;
   layers?: {
     smtTimeoutMs?: number;
     isolateMemoryLimitMb?: number;
     enableConcolicProof?: boolean;
     /** Skip Layer 3 (SMT / Z3 solver pass). */
     skip3?: boolean;
+    /** Alias for disabling SMT / Layer 3 checks. */
+    skipSmt?: boolean;
     /** Skip Layer 4 (node:vm sandbox pass). */
     skip4?: boolean;
   };
@@ -403,7 +414,9 @@ export interface ResolvedOptions {
   cacheFrom?: string;
   cacheTo?: string;
   /** Reuse cache entries across Core or plugin version updates. */
-  stopNewCacheOnUpdate: boolean;
+  stopNewCacheOnUpdate?: boolean;
+  /** Maximum parser workers; defaults to a conservative adaptive limit. */
+  maxWorkers: number;
   layers: {
     smtTimeoutMs: number;
     isolateMemoryLimitMb: number;

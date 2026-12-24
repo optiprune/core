@@ -1,4 +1,4 @@
-import { AnalyzerPlugin } from "../types.js";
+import { AnalyzerPlugin, PluginAdapter } from "../types.js";
 import { t } from "../ast-utils.js";
 import path from "pathe";
 
@@ -62,7 +62,7 @@ const SVELTEKIT_ROUTE_EXPORTS = new Set([
   "trailingSlash",
 ]);
 
-const svelteKitByRoot = new Map<string, boolean>();
+const svelteKitByAdapter = new WeakMap<PluginAdapter, boolean>();
 
 function packageName(specifier: string): string {
   const parts = specifier.split("/");
@@ -80,7 +80,7 @@ export const SveltePlugin: AnalyzerPlugin = {
       ...pkg?.devDependencies,
       ...pkg?.peerDependencies,
     };
-    svelteKitByRoot.set(adapter.getConfig().rootDir, Boolean(allDeps["@sveltejs/kit"]));
+    svelteKitByAdapter.set(adapter, Boolean(allDeps["@sveltejs/kit"]));
     if (pkg) {
       if (SVELTE_PACKAGES.some((pkgName) => pkgName in allDeps)) {
         return true;
@@ -107,7 +107,7 @@ export const SveltePlugin: AnalyzerPlugin = {
         ...pkg?.devDependencies,
         ...pkg?.peerDependencies,
       };
-      svelteKitByRoot.set(adapter.getConfig().rootDir, Boolean(allDeps["@sveltejs/kit"]));
+      svelteKitByAdapter.set(adapter, Boolean(allDeps["@sveltejs/kit"]));
 
       const hasSvelteDep = SVELTE_PACKAGES.some((p) => p in allDeps);
 
@@ -272,8 +272,8 @@ export const SveltePlugin: AnalyzerPlugin = {
   },
 };
 
-function allDepsHasKit(adapter: any): boolean {
-  return svelteKitByRoot.get(adapter.getConfig().rootDir) ?? false;
+function allDepsHasKit(adapter: PluginAdapter): boolean {
+  return svelteKitByAdapter.get(adapter) ?? false;
 }
 
 export default SveltePlugin;

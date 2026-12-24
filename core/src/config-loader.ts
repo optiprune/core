@@ -54,6 +54,7 @@ export const DEFAULT_CONFIG: ResolvedOptions = {
   verbose: false,
   fix: false,
   stopNewCacheOnUpdate: false,
+  maxWorkers: 4,
   workspaceGlobs: [],
   projectPatterns: [],
   unreachableFileIgnorePatterns: [],
@@ -277,7 +278,7 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
 
   // ── ignore ───────────────────────────────────────────────────────────────
   const userIgnore = Array.isArray(userConfig.ignore) ? userConfig.ignore : [];
-  const ignore = Array.from(new Set([...DEFAULT_IGNORE, ...userIgnore]));
+  const ignore = Array.from(new Set([...DEFAULT_IGNORE, ...base.ignore, ...userIgnore]));
 
   // ── sourceMapping ────────────────────────────────────────────────────────
   const sourceMapping = {
@@ -320,6 +321,7 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
     ...base.layers,
     ...(userConfig.layers ?? {}),
   };
+  if (layers.skipSmt) layers.skip3 = true;
 
   // ── rules ────────────────────────────────────────────────────────────────
   const rules = {
@@ -357,6 +359,10 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
     ignoreUnknownImport: userConfig.ignoreUnknownImport ?? base.ignoreUnknownImport,
     extensions,
     ignore,
+    schemaEnums:
+      userConfig.schemaEnums && typeof userConfig.schemaEnums === "object"
+        ? { ...base.schemaEnums, ...userConfig.schemaEnums }
+        : base.schemaEnums,
     sourceMapping,
     ignoreDependencies,
     externalContracts,
@@ -366,6 +372,12 @@ export function mergeConfig(base: ResolvedOptions, userConfig: Config): Resolved
     rules,
     plugins,
     stopNewCacheOnUpdate: userConfig.stopNewCacheOnUpdate ?? base.stopNewCacheOnUpdate,
+    maxWorkers:
+      typeof userConfig.maxWorkers === "number" && Number.isFinite(userConfig.maxWorkers)
+        ? Math.max(0, Math.floor(userConfig.maxWorkers))
+        : base.maxWorkers,
+    cacheFrom: userConfig.cacheFrom ?? base.cacheFrom,
+    cacheTo: userConfig.cacheTo ?? base.cacheTo,
     ...(userConfig.failOn !== undefined && { failOn: userConfig.failOn }),
     ...(userConfig.reportUnusedExports !== undefined && {
       reportUnusedExports: userConfig.reportUnusedExports,

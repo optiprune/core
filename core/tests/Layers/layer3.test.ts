@@ -10,6 +10,8 @@ const phiRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-phi");
 const edgeCasesRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-edge-cases");
 const iterableRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-iterable");
 const pluginPhiRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-plugin-phi");
+const dynamicValuesRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-dynamic-values");
+const hardeningRootDir = path.resolve(__dirname, "../fixtures/layers/layer3-hardening");
 
 describe("Layer 3: SMT Constraint Solver", () => {
   it("should detect mathematically impossible paths using Z3", async () => {
@@ -48,6 +50,26 @@ describe("Layer 3: SMT Constraint Solver", () => {
         (finding.location?.start.line ?? 0) >= 30,
     );
     expect(unsoundFindings).toHaveLength(0);
+  });
+
+  it("tracks known object, closure, reassignment, and finite-loop values", async () => {
+    const report = await analyze({
+      rootDir: dynamicValuesRootDir,
+      entry: ["dynamic-values.ts"],
+      includeConventionalEntries: false,
+    });
+    expect(
+      report.findings.filter((finding) => finding.rule === "constant-condition").length,
+    ).toBeGreaterThanOrEqual(5);
+  });
+
+  it("does not publish unsound known-loop or closure state", async () => {
+    const report = await analyze({
+      rootDir: hardeningRootDir,
+      entry: ["soundness.ts"],
+      includeConventionalEntries: false,
+    });
+    expect(report.findings.filter((finding) => finding.rule === "constant-condition")).toEqual([]);
   });
 
   it("does not fold a shadowed call using a same-named module function", async () => {

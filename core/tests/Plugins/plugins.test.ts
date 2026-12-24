@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import os from "node:os";
 import { PluginEngine } from "../../src/engine.js";
 import { ReactPlugin } from "../../src/plugins/react-plugin.js";
 import { NextjsPlugin } from "../../src/plugins/nextjs-plugin.js";
@@ -30,7 +31,7 @@ describe("Plugin Adapter & Framework Plugins", () => {
   it("ReactPlugin should identify components and hooks", async () => {
     const fs = await import("node:fs/promises");
     const path = await import("pathe");
-    const rootDir = "/tmp/react-test";
+    const rootDir = path.join(os.tmpdir(), "react-test");
     await fs.mkdir(rootDir, { recursive: true });
     await fs.writeFile(
       path.join(rootDir, "package.json"),
@@ -70,7 +71,7 @@ describe("Plugin Adapter & Framework Plugins", () => {
   it("NextjsPlugin should identify conventional entry points when enabled", async () => {
     const fs = await import("node:fs/promises");
     const path = await import("pathe");
-    const rootDir = "/tmp/next-test";
+    const rootDir = path.join(os.tmpdir(), "next-test");
     await fs.mkdir(rootDir, { recursive: true });
     await fs.writeFile(
       path.join(rootDir, "package.json"),
@@ -104,7 +105,7 @@ describe("Plugin Adapter & Framework Plugins", () => {
   it("NuxtPlugin should identify directory conventions when enabled", async () => {
     const fs = await import("node:fs/promises");
     const path = await import("pathe");
-    const rootDir = "/tmp/nuxt-test";
+    const rootDir = path.join(os.tmpdir(), "nuxt-test");
     await fs.mkdir(rootDir, { recursive: true });
     await fs.writeFile(
       path.join(rootDir, "package.json"),
@@ -142,7 +143,7 @@ describe("Plugin Adapter & Framework Plugins", () => {
     // Create a temporary package.json
     const fs = await import("node:fs/promises");
     const path = await import("pathe");
-    const rootDir = "/tmp/optiprune-test-detection";
+    const rootDir = path.join(os.tmpdir(), "optiprune-test-detection");
     await fs.mkdir(rootDir, { recursive: true });
     await fs.writeFile(
       path.join(rootDir, "package.json"),

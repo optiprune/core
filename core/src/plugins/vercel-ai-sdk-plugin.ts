@@ -26,9 +26,18 @@ interface FileState {
   emitted: Set<string>;
 }
 
-const files = new Map<string, FileState>();
+const filesByAdapter = new WeakMap<PluginAdapter, Map<string, FileState>>();
+function filesFor(adapter: PluginAdapter): Map<string, FileState> {
+  let map = filesByAdapter.get(adapter);
+  if (!map) {
+    map = new Map<string, FileState>();
+    filesByAdapter.set(adapter, map);
+  }
+  return map;
+}
 
-function stateFor(file: string): FileState {
+function stateFor(adapter: PluginAdapter, file: string): FileState {
+  const files = filesFor(adapter);
   let state = files.get(file);
   if (!state) {
     state = {
@@ -142,9 +151,9 @@ export const VercelAiSdkPlugin: AnalyzerPlugin = {
   version: "1.0.0",
   detect: (adapter) => hasDeclaredPackage(adapter, PACKAGES),
   lifecycle: {
-    onProjectInit: () => files.clear(),
+    onProjectInit: (adapter) => filesFor(adapter).clear(),
     onASTNode: (node: any, file, adapter, ancestors = []) => {
-      const state = stateFor(file);
+      const state = stateFor(adapter, file);
       recordImport(node, state, adapter);
       if (isPackageRequire(node, PACKAGE_SET))
         adapter.markPackageAsUsed(nodeName(node.arguments?.[0])!);

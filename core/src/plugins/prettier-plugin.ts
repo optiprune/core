@@ -1,5 +1,6 @@
 import { AnalyzerPlugin } from "../types.js";
 import { t } from "../ast-utils.js";
+import { parsePluginJson } from "../json-utils.js";
 import path from "pathe";
 
 const PRETTIER_CONFIG_FILES = [
@@ -21,15 +22,7 @@ const PRETTIER_CONFIG_FILES = [
 const PRETTIER_FILE_REGEX = /^(\.)?prettier(rc|\.config)/;
 
 function parseJsonc<T = any>(content: string): T | null {
-  try {
-    const cleanJson = content
-      .replace(/\/\/.*/g, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/,(\s*[\]}])/g, "$1");
-    return JSON.parse(cleanJson);
-  } catch {
-    return null;
-  }
+  return parsePluginJson<T>(content);
 }
 
 export const PrettierPlugin: AnalyzerPlugin = {
