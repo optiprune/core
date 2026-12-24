@@ -1,4 +1,4 @@
-import { AnalyzerPlugin } from "../types.js";
+import { AnalyzerPlugin, PluginAdapter } from "../types.js";
 import { t } from "../ast-utils.js";
 
 const NODE_BUILTINS = new Set([
@@ -52,6 +52,8 @@ interface NodePluginState {
   usedBuiltins: Set<string>;
 }
 
+const nodeStateByAdapter = new WeakMap<PluginAdapter, NodePluginState>();
+
 export const NodeBuiltinPlugin: AnalyzerPlugin = {
   name: "node-builtin-plugin",
   version: "1.1.0",
@@ -73,13 +75,13 @@ export const NodeBuiltinPlugin: AnalyzerPlugin = {
         adapter.markPackageAsUsed("@types/node");
       }
 
-      (adapter as any).__nodePluginState = {
+      nodeStateByAdapter.set(adapter, {
         hasTypesNode,
         usedBuiltins: new Set<string>(),
-      } as NodePluginState;
+      });
     },
     onASTNode: (node: any, fileId, adapter) => {
-      const state = (adapter as any).__nodePluginState as NodePluginState | undefined;
+      const state = nodeStateByAdapter.get(adapter);
       if (!state) return;
 
       let specifier: string | undefined;
@@ -115,7 +117,6 @@ export const NodeBuiltinPlugin: AnalyzerPlugin = {
       const rootModule = cleanSpecifier.split("/")[0] ?? "";
 
       if (isNodeProtocol || NODE_BUILTINS.has(rootModule)) {
-        adapter.markAsUsed(fileId);
         state.usedBuiltins.add(specifier);
 
         if (state.hasTypesNode) {
@@ -125,7 +126,7 @@ export const NodeBuiltinPlugin: AnalyzerPlugin = {
     },
 
     onAnalysisComplete: async (adapter) => {
-      const state = (adapter as any).__nodePluginState as NodePluginState | undefined;
+      const state = nodeStateByAdapter.get(adapter);
       if (!state || state.hasTypesNode) return;
 
       if (state.usedBuiltins.size > 0) {

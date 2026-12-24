@@ -56,7 +56,7 @@ function compiledPathAliases(options: ResolvedOptions): CompiledPathAlias[] {
       const wildcardCount = (alias.match(/\*/g) ?? []).length;
       const aliasPattern = alias
         .split("*")
-        .map((part) => part.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&"))
+        .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
         .join("(.*)");
       return {
         alias,
@@ -880,6 +880,7 @@ export function buildImportUsage(modules: Map<string, ModuleRecord>): Map<string
           node.type === "CallExpression" &&
           node.callee?.type === "MemberExpression" &&
           node.callee.object?.type === "Identifier" &&
+          node.callee.object.name === "Object" &&
           !node.callee.computed &&
           ["keys", "values", "entries", "assign"].includes(node.callee.property?.name)
         ) {
@@ -1240,6 +1241,8 @@ export function buildUsedExports(
               let isUsedViaReExport = false;
 
               if (edge.kind === "export-all") {
+                // ECMAScript `export *` never re-exports `default`.
+                if (exp.isDefault || exp.exportedAs === "default") continue;
                 const locallyShadows = module.exports.some(
                   (candidate) => !candidate.isWildcard && candidate.exportedAs === exp.exportedAs,
                 );
@@ -1272,22 +1275,9 @@ export function buildUsedExports(
                     namespaceMembers.has("*") ||
                     namespaceMembers.has(exp.exportedAs));
 
-                // Also check if it's a default export being requested via a name (not common for export *)
-                const isDefaultRequested = exp.isDefault && effectiveUsage.names.has("default");
-
-                if (
-                  isPublicApiReExport ||
-                  isRequested ||
-                  isRequestedThroughNamespace ||
-                  isDefaultRequested
-                ) {
+                // ECMAScript `export *` never re-exports `default`.
+                if (isPublicApiReExport || isRequested || isRequestedThroughNamespace) {
                   isUsedViaReExport = true;
-                } else {
-                  // DEEP ALIAS FIX for export *
-                  // Check if any consumer of 'module' uses this name via wildcard or direct name
-                  if (effectiveUsage.wildcard || effectiveUsage.names.has(exp.exportedAs)) {
-                    isUsedViaReExport = true;
-                  }
                 }
               } else if (edge.kind === "export-from") {
                 for (const edgeImportName of edge.importedNames) {

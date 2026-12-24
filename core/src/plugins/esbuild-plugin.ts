@@ -1,6 +1,44 @@
-import { AnalyzerPlugin } from "../types.js";
+import { AnalyzerPlugin, PluginAdapter } from "../types.js";
 import { t } from "../ast-utils.js";
+import { walkAst } from "../parser.js";
 import { tokenizeCommand } from "../plugin-utils.js";
+
+const esbuildImportCache = new WeakMap<PluginAdapter, Map<string, boolean>>();
+
+function fileImportsEsbuild(adapter: PluginAdapter, fileId: string): boolean {
+  let cache = esbuildImportCache.get(adapter);
+  if (!cache) {
+    cache = new Map<string, boolean>();
+    esbuildImportCache.set(adapter, cache);
+  }
+  const cached = cache.get(fileId);
+  if (cached !== undefined) return cached;
+  const ast = adapter.getAst(fileId);
+  let found = false;
+  if (ast) {
+    walkAst(ast, (n: any) => {
+      if (found) return;
+      if (
+        (n.type === "ImportDeclaration" ||
+          n.type === "ExportNamedDeclaration" ||
+          n.type === "ExportAllDeclaration") &&
+        n.source?.value === "esbuild"
+      ) {
+        found = true;
+        return;
+      }
+      if (n.type === "CallExpression") {
+        const isReq = n.callee?.type === "Identifier" && n.callee.name === "require";
+        const isDynImport = n.callee?.type === "Import";
+        if ((isReq || isDynImport) && n.arguments?.[0]?.value === "esbuild") {
+          found = true;
+        }
+      }
+    });
+  }
+  cache.set(fileId, found);
+  return found;
+}
 
 const ESBUILD_CONFIG_FILES = [
   "esbuild.config.js",
@@ -267,8 +305,9 @@ export const ESBuildPlugin: AnalyzerPlugin = {
         }
       }
 
-      // 3. Detect esbuild API calls & entryPoints extraction
+      // 3. Detect esbuild API calls & entryPoints extraction (only when file imports/requires esbuild)
       if (t.isCallExpression(node)) {
+        if (!fileImportsEsbuild(adapter, fileId)) return;
         let methodName: string | null = null;
 
         // Matches esbuild.build(...) or esbuild.context(...)

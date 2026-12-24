@@ -7,7 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { compileGlobs, matchesAnyGlob } from "./fs-utils.js";
 import { resolveLocalSpecifier } from "./fs-utils.js";
 import { ObjectMemberPlugin } from "./plugins/object-member-plugin.js";
-import { parse as parseJsonc, type ParseError } from "jsonc-parser";
+import { parsePluginJson } from "./json-utils.js";
+import { packageRoot } from "./plugin-utils.js";
 
 // ── Verbose debug helper ────────────────────────────────────────────────────
 // All engine-level debug messages go to stderr so they never pollute JSON /
@@ -16,30 +17,9 @@ import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 function dbg(verbose: boolean | undefined, msg: string): void {
   if (verbose) console.error(msg);
 }
-function stripBom(text: string): string {
-  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
-}
 
-/** JSONC is the native format of tsconfig/jsconfig files. */
-function isJsoncConfig(filename: string): boolean {
-  const base = filename.replace(/\\/g, "/").split("/").pop() ?? "";
-  return (
-    base.endsWith(".jsonc") ||
-    /^tsconfig(?:\.[^/]+)?\.json$/.test(base) ||
-    /^jsconfig(?:\.[^/]+)?\.json$/.test(base)
-  );
-}
-
-function parsePluginJson(content: string, filename: string): unknown {
-  const text = stripBom(content);
-  if (!isJsoncConfig(filename)) return JSON.parse(text);
-  const errors: ParseError[] = [];
-  const value = parseJsonc(text, errors, { allowTrailingComma: true });
-  if (errors.length > 0) {
-    throw new Error(`Invalid JSONC in ${filename}`);
-  }
-  return value ?? null;
-}
+const OPTIPRUNE_CORE_DIR = path.dirname(fileURLToPath(import.meta.url));
+const OPTIPRUNE_PACKAGE_ROOT = path.resolve(OPTIPRUNE_CORE_DIR, "..");
 
 function isAnalyzerPlugin(value: unknown): value is AnalyzerPlugin {
   if (!value || typeof value !== "object") return false;
@@ -85,8 +65,13 @@ function safeResolve(rootDir: string, targetPath: string): string | null {
   const resolved = path.resolve(rootDir, targetPath);
   const relative = path.relative(rootDir, resolved);
 
-  // If the path starts with '..' or points to a different root, it escaped rootDir
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
+  // If the path starts with '..' segment or points to a different root, it escaped rootDir
+  if (
+    relative === ".." ||
+    relative.startsWith("../") ||
+    relative.startsWith("..\\") ||
+    path.isAbsolute(relative)
+  ) {
     return null;
   }
   return resolved;
@@ -160,13 +145,27 @@ export class PluginEngine {
               if (pluginName && pluginLifecycle) {
                 const stem = file.replace(/\.(?:[cm]?js|ts)$/i, "");
                 this.pluginFileStems.set(plugin, stem);
+                const normalizedRoot = path.resolve(context.options.rootDir).replace(/\\/g, "/");
+                const normalizedCoreRoot = OPTIPRUNE_PACKAGE_ROOT.replace(/\\/g, "/");
+                const isAnalyzingSelf =
+                  process.platform === "win32"
+                    ? normalizedRoot.toLowerCase() === normalizedCoreRoot.toLowerCase() ||
+                      normalizedRoot.toLowerCase().startsWith(`${normalizedCoreRoot.toLowerCase()}/`) ||
+                      normalizedCoreRoot.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)
+                    : normalizedRoot === normalizedCoreRoot ||
+                      normalizedRoot.startsWith(`${normalizedCoreRoot}/`) ||
+                      normalizedCoreRoot.startsWith(`${normalizedRoot}/`);
                 const sourceModule = [...context.modules.values()].find((candidate) => {
                   const normalized = candidate.id.replace(/\\/g, "/");
-                  return (
+                  const matchesPath =
                     normalized.endsWith(`/src/plugins/${stem}.ts`) ||
                     normalized.endsWith(`/src/plugins/${stem}.js`) ||
                     normalized.endsWith(`/plugins/${stem}.ts`) ||
-                    normalized.endsWith(`/plugins/${stem}.js`)
+                    normalized.endsWith(`/plugins/${stem}.js`);
+                  if (!matchesPath) return false;
+                  if (isAnalyzingSelf) return true;
+                  return candidate.exports.some((exp) =>
+                    sourceExportNames.includes(exp.exportedAs),
                   );
                 });
                 if (sourceModule) {
@@ -338,10 +337,13 @@ export class PluginEngine {
       }
     }
 
+    // Recompile ignore globs after onProjectInit so plugin-contributed ignores take effect immediately.
+    const activeIgnorePatterns = compileGlobs(context.options?.ignore ?? []);
+
     const pendingPluginHooks: Promise<void>[] = [];
     for (const module of context.modules.values()) {
       // Check ignore list resolved from options (including plugin config updates)
-      if (matchesAnyGlob(module.id, compiledIgnorePatterns, context.options?.rootDir)) {
+      if (matchesAnyGlob(module.id, activeIgnorePatterns, context.options?.rootDir)) {
         continue;
       }
 
@@ -458,6 +460,7 @@ export class PluginEngine {
               ? ["test", "tests", "fixtures", "__tests__", "__mocks__"]
               : []),
           ]);
+          const ignoreMatchers = compileGlobs(context.options.ignore ?? []);
           const files: string[] = [];
           const visit = async (directory: string): Promise<void> => {
             let entries;
@@ -467,17 +470,16 @@ export class PluginEngine {
               return;
             }
             for (const entry of entries) {
+              const fullPath = path.join(directory, entry.name);
+              const relative = path.relative(context.options.rootDir, fullPath).replace(/\\/g, "/");
               if (entry.isDirectory()) {
-                if (!ignoredDirectories.has(entry.name))
-                  await visit(path.join(directory, entry.name));
+                if (!ignoredDirectories.has(entry.name) && !matchesAnyGlob(relative, ignoreMatchers)) {
+                  await visit(fullPath);
+                }
                 continue;
               }
-              if (entry.isFile()) {
-                files.push(
-                  path
-                    .relative(context.options.rootDir, path.join(directory, entry.name))
-                    .replace(/\\/g, "/"),
-                );
+              if (entry.isFile() && !matchesAnyGlob(relative, ignoreMatchers)) {
+                files.push(relative);
               }
             }
           };
@@ -538,6 +540,7 @@ export class PluginEngine {
             if (!isReExportEdge && !isLocalImportReExport) continue;
             const targetIds = edge.target ? [edge.target] : [];
             for (const targetId of targetIds) {
+              if (edge.kind === "export-all" && current.name === "default") continue;
               if (
                 edge.kind === "export-all" ||
                 edge.importedNames.includes("*") ||
@@ -593,7 +596,7 @@ export class PluginEngine {
         if (!safePath) return null;
         try {
           const content = await fs.readFile(safePath, "utf8");
-          return parsePluginJson(content, filename);
+          return parsePluginJson(content);
         } catch {
           return null;
         }
@@ -658,7 +661,9 @@ export class PluginEngine {
       markRelativeFileAsUsed: (sourceFileId, referencedPath) => {
         if (
           !referencedPath ||
-          (!referencedPath.startsWith(".") && !referencedPath.startsWith("/"))
+          (!referencedPath.startsWith(".") &&
+            !referencedPath.startsWith("/") &&
+            !/^[A-Za-z]:[\\/]/.test(referencedPath))
         ) {
           return;
         }
@@ -701,7 +706,8 @@ export class PluginEngine {
         );
       },
       markPackageAsUsed: (packageName) => {
-        context.usedPackages?.add(packageName);
+        if (typeof packageName !== "string" || !packageName) return;
+        context.usedPackages?.add(packageRoot(packageName));
       },
       markMissingDevDependency: (packageName, file, message) => {
         this.findings.push({
@@ -733,7 +739,12 @@ export class PluginEngine {
             path.isAbsolute(pattern) ? pattern : path.resolve(context.options.rootDir, pattern),
           );
         context.options.entry = Array.from(new Set([...context.options.entry, ...normalized]));
-        for (const entry of normalized) context.entryPoints?.add(entry);
+        for (const entry of normalized) {
+          // Do not pollute entryPoints with unexpanded glob patterns.
+          if (!/[*?[\]{}]/.test(entry)) {
+            context.entryPoints?.add(entry);
+          }
+        }
       },
       addIgnorePatterns: (patterns) => {
         const validPatterns = patterns.filter(

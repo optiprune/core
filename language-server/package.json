@@ -40,7 +40,7 @@
     "format": "oxfmt --ignore-path ../.oxfmtignore"
   },
   "dependencies": {
-    "@optiprune/core": "^1.16.1",
+    "@optiprune/core": "2.0.0-alpha.3",
     "vscode-languageserver": "^10.1.2",
     "vscode-languageserver-textdocument": "^1.0.15",
     "vscode-uri": "^3.2.0"

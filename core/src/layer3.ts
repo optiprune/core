@@ -13,7 +13,13 @@ async function getZ3Context(): Promise<any> {
     const { Context } = await init();
     return Context("main");
   })();
-  return z3ContextPromise;
+  try {
+    return await z3ContextPromise;
+  } catch (err) {
+    // Allow retry if WASM initialization failed transiently.
+    z3ContextPromise = undefined;
+    throw err;
+  }
 }
 
 /**
@@ -555,6 +561,17 @@ async function analyzeSsaStatements(
       } else if (stmt.init?.type === "ExpressionStatement") {
         await analyzeSsaStatements(
           [stmt.init],
+          z3,
+          solver,
+          module,
+          findings,
+          pathConditions,
+          context,
+          state,
+        );
+      } else if (stmt.init && stmt.init.type !== "VariableDeclaration") {
+        await analyzeSsaStatements(
+          [{ type: "ExpressionStatement", expression: stmt.init }],
           z3,
           solver,
           module,

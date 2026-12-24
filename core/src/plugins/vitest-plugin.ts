@@ -1,4 +1,4 @@
-import { AnalyzerPlugin } from "../types.js";
+import { AnalyzerPlugin, PluginAdapter } from "../types.js";
 import { t } from "../ast-utils.js";
 import {
   loadStaticPluginConfig,
@@ -13,7 +13,15 @@ import path from "pathe";
  * `onASTNode` runs later without access to the parsed config, but it resolves
  * `setupFiles` and needs the same root.
  */
-const vitestRootsByConfigFile = new Map<string, string>();
+const vitestRootsByAdapter = new WeakMap<PluginAdapter, Map<string, string>>();
+function vitestRootsFor(adapter: PluginAdapter): Map<string, string> {
+  let map = vitestRootsByAdapter.get(adapter);
+  if (!map) {
+    map = new Map<string, string>();
+    vitestRootsByAdapter.set(adapter, map);
+  }
+  return map;
+}
 
 const VITEST_CONFIG_BASENAMES = [
   "vitest.config.ts",
@@ -276,7 +284,10 @@ export const VitestPlugin: AnalyzerPlugin = {
 
       for (const loaded of parsedConfigs) {
         const vitestRoot = resolveVitestRoot(loaded.file, loaded.config);
-        vitestRootsByConfigFile.set(normalize(loaded.file), vitestRoot);
+        const absoluteConfigPath = path.isAbsolute(loaded.file)
+          ? normalize(loaded.file)
+          : normalize(path.resolve(adapter.getConfig().rootDir, loaded.file));
+        vitestRootsFor(adapter).set(absoluteConfigPath, vitestRoot);
         const testSection = stringRecord(loaded.config.test);
 
         // `setupFiles` are relative to the Vitest root, not to the config file.
@@ -365,8 +376,11 @@ export const VitestPlugin: AnalyzerPlugin = {
       if (t.isObjectProperty(node) && t.isIdentifier(node.key) && node.key.name === "setupFiles") {
         // falls back to the config directory when the static config could not be
         // read; otherwise the Vitest root (`test.root || root`) wins.
+        const absoluteFileId = path.isAbsolute(fileId)
+          ? normalize(fileId)
+          : normalize(path.resolve(adapter.getConfig().rootDir, fileId));
         const configDirectory =
-          vitestRootsByConfigFile.get(normalize(fileId)) ?? path.dirname(normalize(fileId));
+          vitestRootsFor(adapter).get(absoluteFileId) ?? path.dirname(normalize(fileId));
         const markSetupFile = (configuredPath: string) => {
           if (isModuleReference(configuredPath)) {
             adapter.markPackageAsUsed(configuredPath);

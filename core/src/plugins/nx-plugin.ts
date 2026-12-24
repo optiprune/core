@@ -1,5 +1,6 @@
 import { AnalyzerPlugin } from "../types.js";
 import { t } from "../ast-utils.js";
+import { parsePluginJson } from "../json-utils.js";
 import path from "pathe";
 
 const NX_CONFIG_FILES = ["nx.json", "workspace.json"];
@@ -23,15 +24,7 @@ const NX_PACKAGES = [
 ];
 
 function parseJsonc<T = any>(content: string): T | null {
-  try {
-    const cleanJson = content
-      .replace(/\/\/.*/g, "")
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/,(\s*[\]}])/g, "$1");
-    return JSON.parse(cleanJson);
-  } catch {
-    return null;
-  }
+  return parsePluginJson<T>(content);
 }
 
 export const NxPlugin: AnalyzerPlugin = {

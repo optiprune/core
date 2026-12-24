@@ -112,8 +112,95 @@ export interface SfcExtractResult {
   isSetup: boolean;
   /** True when the file had a <script> block at all. */
   hasScript: boolean;
-  /** Potential component names found in the template. */
+  /** Potential component names found in the template (PascalCase). */
   templateTags: string[];
+  /** External script references declared via `<script src="...">` (common in Vue 2). */
+  scriptSrcs?: string[];
+}
+
+const VUE_BUILTIN_TAGS = new Set([
+  "template",
+  "script",
+  "style",
+  "slot",
+  "component",
+  "transition",
+  "transition-group",
+  "keep-alive",
+  "teleport",
+  "suspense",
+  "router-view",
+  "router-link",
+  "nuxt-link",
+  "nuxt-child",
+  "client-only",
+]);
+
+function stripHtmlCommentsPreservingNewlines(source: string): string {
+  return source.replace(/<!--[\s\S]*?-->/g, (match) => match.replace(/[^\n]/g, " "));
+}
+
+function kebabToPascal(tag: string): string {
+  return tag
+    .split("-")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join("");
+}
+
+/**
+ * Find the index of the `>` closing an HTML/SFC opening tag starting at `start`,
+ * ignoring `>` characters inside quoted attribute values.
+ */
+function findTagOpenEnd(source: string, start: number): number {
+  let quote = "";
+  for (let i = start; i < source.length; i++) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ">") return i;
+  }
+  return -1;
+}
+
+/**
+ * Extract top-level balanced `<template>...</template>` inner contents so nested
+ * Vue 2/3 `<template v-if="...">...</template>` blocks never truncate the outer template.
+ */
+function extractTopLevelTemplateBodies(source: string): string[] {
+  const bodies: string[] = [];
+  const tagRe = /<\/?template\b/gi;
+  let match: RegExpExecArray | null;
+  let depth = 0;
+  let bodyStart = -1;
+
+  while ((match = tagRe.exec(source)) !== null) {
+    const isClosing = source[match.index + 1] === "/";
+    const openEnd = findTagOpenEnd(source, match.index);
+    if (openEnd < 0) break;
+    const rawTag = source.slice(match.index, openEnd + 1);
+    const isSelfClosing = !isClosing && rawTag.slice(0, -1).trimEnd().endsWith("/");
+    tagRe.lastIndex = openEnd + 1;
+
+    if (isSelfClosing) continue;
+    if (!isClosing) {
+      if (depth === 0) bodyStart = openEnd + 1;
+      depth++;
+    } else if (depth > 0) {
+      depth--;
+      if (depth === 0 && bodyStart >= 0) {
+        bodies.push(source.slice(bodyStart, match.index));
+        bodyStart = -1;
+      }
+    }
+  }
+  return bodies;
 }
 
 /**
@@ -121,100 +208,146 @@ export interface SfcExtractResult {
  * requires pre-processing before JS/TS parsing.
  */
 export function isSfcPath(filePath: string): boolean {
-  return filePath.endsWith(".vue") || filePath.endsWith(".svelte") || filePath.endsWith(".astro");
+  const lower = filePath.toLowerCase();
+  return lower.endsWith(".vue") || lower.endsWith(".svelte") || lower.endsWith(".astro");
 }
 
 /**
- * Extracts the `<script>` / `<script setup>` block from a SFC source string.
- *
- * Strategy:
- *  1. Find the first `<script` tag (optionally with `setup` and `lang` attrs).
- *  2. Collect everything up to the matching `</script>` close tag.
- *  3. Pad the lines *before* the script block with empty lines so that
- *     line numbers reported by the parser still correspond to the original file.
- *
- * Returns an `SfcExtractResult` with `hasScript = false` when no script block
- * is present (template-only components are valid and produce zero edges).
+ * Extracts `<script>` / `<script setup>` blocks from an SFC source string,
+ * preserving line numbers via leading newlines. Handles Vue 2 patterns such as
+ * nested `<template>` blocks, `<script src="...">`, kebab-case component tags,
+ * HTML comments containing `<script>`, and multiple script blocks on one line.
  */
 export function extractSfcScript(source: string, filePath: string): SfcExtractResult {
   let scriptContent = "";
   let hasScript = false;
   let isSetup = false;
   let detectedLang: "ts" | "tsx" | "jsx" | "js" = "js";
+  let hasExplicitLang = false;
   const templateTags = new Set<string>();
+  const scriptSrcs: string[] = [];
+  const lowerPath = filePath.toLowerCase();
 
   // Default language heuristics per framework
-  if (filePath.endsWith(".vue")) detectedLang = "ts";
-  else if (filePath.endsWith(".svelte")) detectedLang = "ts";
-  else if (filePath.endsWith(".astro")) detectedLang = "ts";
+  if (lowerPath.endsWith(".vue") || lowerPath.endsWith(".svelte") || lowerPath.endsWith(".astro")) {
+    detectedLang = "ts";
+  }
+
+  const sanitized = stripHtmlCommentsPreservingNewlines(source);
 
   // ── 1. Handle .astro Frontmatter (--- ... ---) ───────────────────────────
-  if (filePath.endsWith(".astro")) {
+  if (lowerPath.endsWith(".astro")) {
     const frontmatterRe = /^---\s*\n([\s\S]*?)\n---/m;
-    const match = frontmatterRe.exec(source);
+    const match = frontmatterRe.exec(sanitized);
     if (match) {
       scriptContent = "\n" + match[1];
     }
   }
 
-  // ── 2. Handle <script> tags (Vue, Svelte, Astro) ─────────────────────────
-  // A self-closing `<script … />` tag (common in Astro for JSON-LD payloads via
-  // `set:html`) is not an opening tag. The final attribute character must be
-  // neither whitespace nor `/`, so both `.../>` and `.../ >` are excluded before
-  // the lazy body match can swallow a later real script block.
-  const scriptTagRe = /<script\b((?:[^>]*?[^\/\s])?)\s*>([\s\S]*?)<\/script>/gi;
-  let m: RegExpExecArray | null;
-
-  while ((m = scriptTagRe.exec(source)) !== null) {
-    const attrs = m[1] ?? "";
-    const content = m[2] ?? "";
-    const matchStart = m.index;
-
-    // Defensive guard for parser backends that report the self-closing marker
-    // inside the captured attribute text instead of before the closing bracket.
-    if (attrs.trim().endsWith("/")) continue;
-
-    if (/\bsetup\b/i.test(attrs)) {
-      isSetup = true;
+  // ── 2. Handle <script> tags on raw source (skip HTML comments outside <script>) ─
+  //    Mask extracted <script> bodies before scanning <template> blocks so JS/TS
+  //    string literals like `template: '<template>...</template>'` or
+  //    `'<!-- comment -->'` are never corrupted or misread as SFC markup.
+  const maskedChars = source.split("");
+  const maskRange = (start: number, end: number) => {
+    for (let i = start; i < end && i < maskedChars.length; i++) {
+      if (maskedChars[i] !== "\n") maskedChars[i] = " ";
     }
-
-    const langMatch = /\blang=["']([^"']+)["']/i.exec(attrs);
-    if (langMatch?.[1]) {
-      const l = langMatch[1].toLowerCase();
-      if (l === "ts" || l === "typescript") detectedLang = "ts";
-      else if (l === "tsx") detectedLang = "tsx";
-      else if (l === "jsx") detectedLang = "jsx";
-      else if (l === "js") detectedLang = "js";
+  };
+  let cursor = 0;
+  while (cursor < source.length) {
+    if (source.startsWith("<!--", cursor)) {
+      const commentEnd = source.indexOf("-->", cursor + 4);
+      const end = commentEnd >= 0 ? commentEnd + 3 : source.length;
+      maskRange(cursor, end);
+      cursor = end;
+      continue;
     }
+    if (/^<script\b/i.test(source.slice(cursor, cursor + 8))) {
+      const openEnd = findTagOpenEnd(source, cursor);
+      if (openEnd < 0) break;
+      const attrs = source.slice(cursor + 7, openEnd);
+      // Skip self-closing `<script ... />` and `<script ... / >` tags.
+      if (attrs.trimEnd().endsWith("/")) {
+        maskRange(cursor, openEnd + 1);
+        cursor = openEnd + 1;
+        continue;
+      }
 
-    const precedingText = source.slice(0, matchStart);
-    const targetLineCount = precedingText.split("\n").length;
-    const currentLineCount = scriptContent.split("\n").length;
+      const closeRe = /<\/script\s*>/gi;
+      closeRe.lastIndex = openEnd + 1;
+      const closeMatch = closeRe.exec(source);
+      if (!closeMatch) {
+        cursor = openEnd + 1;
+        continue;
+      }
 
-    if (targetLineCount > currentLineCount) {
-      scriptContent += "\n".repeat(targetLineCount - currentLineCount);
+      const content = source.slice(openEnd + 1, closeMatch.index);
+      const matchStart = cursor;
+      const matchEnd = closeMatch.index + closeMatch[0].length;
+      maskRange(matchStart, matchEnd);
+      cursor = matchEnd;
+
+      if (/\bsetup\b/i.test(attrs)) {
+        isSetup = true;
+      }
+
+      const srcMatch = /\bsrc=["']([^"']+)["']/i.exec(attrs);
+      if (srcMatch?.[1]) {
+        scriptSrcs.push(srcMatch[1]);
+      }
+
+      const langMatch = /\blang=["']([^"']+)["']/i.exec(attrs);
+      if (langMatch?.[1]) {
+        const l = langMatch[1].toLowerCase();
+        if (l === "ts" || l === "typescript") {
+          detectedLang = "ts";
+          hasExplicitLang = true;
+        } else if (l === "tsx") {
+          detectedLang = "tsx";
+          hasExplicitLang = true;
+        } else if (l === "jsx" && (!hasExplicitLang || detectedLang === "js")) {
+          detectedLang = "jsx";
+          hasExplicitLang = true;
+        } else if (l === "js" && !hasExplicitLang) {
+          detectedLang = "js";
+          hasExplicitLang = true;
+        }
+      }
+
+      const precedingText = source.slice(0, matchStart);
+      const targetLineCount = precedingText.split("\n").length;
+      const currentLineCount = scriptContent.split("\n").length;
+
+      if (targetLineCount > currentLineCount) {
+        scriptContent += "\n".repeat(targetLineCount - currentLineCount);
+      } else if (scriptContent.length > 0 && !scriptContent.endsWith("\n") && content.length > 0) {
+        // Two <script> blocks on the same line must stay separated.
+        scriptContent += ";\n";
+      }
+
+      scriptContent += content;
+      hasScript = true;
+      continue;
     }
-
-    scriptContent += content;
-    hasScript = true;
+    cursor++;
   }
 
-  // ── 3. Extract potential component names from template ───────────────────
-  const templateRe = /<template\b[^>]*>([\s\S]*?)<\/template>/gi;
-  let tm;
-  while ((tm = templateRe.exec(source)) !== null) {
-    const templateContent = tm[1];
-    if (!templateContent) continue;
-    const tagRe = /<([a-zA-Z0-9-]+)\b/g;
-    let tagMatch;
+  // ── 3. Extract potential component names from balanced <template> blocks ─
+  //    Using maskedSource guarantees <script> bodies and HTML comments are ignored.
+  const maskedSource = maskedChars.join("");
+  for (const templateContent of extractTopLevelTemplateBodies(maskedSource)) {
+    const tagRe = /<([a-zA-Z][a-zA-Z0-9-]*)\b/g;
+    let tagMatch: RegExpExecArray | null;
     while ((tagMatch = tagRe.exec(templateContent)) !== null) {
       const tag = tagMatch[1];
-      if (
-        tag &&
-        tag.length > 0 &&
-        tag.charAt(0) === tag.charAt(0).toUpperCase() &&
-        !["Template", "Script", "Style"].includes(tag)
-      ) {
+      if (!tag) continue;
+      const lowerTag = tag.toLowerCase();
+      if (VUE_BUILTIN_TAGS.has(lowerTag)) continue;
+      if (tag.includes("-")) {
+        // Vue 2/3 custom kebab-case component tags (e.g. `<my-button>` -> `MyButton`)
+        templateTags.add(kebabToPascal(tag));
+      } else if (tag.charAt(0) === tag.charAt(0).toUpperCase()) {
         templateTags.add(tag);
       }
     }
@@ -226,6 +359,7 @@ export function extractSfcScript(source: string, filePath: string): SfcExtractRe
     isSetup,
     hasScript, // Crucial: keep false for Astro frontmatter to satisfy tests
     templateTags: Array.from(templateTags),
+    ...(scriptSrcs.length > 0 && { scriptSrcs }),
   };
 }
 
@@ -237,10 +371,11 @@ export function extractSfcScript(source: string, filePath: string): SfcExtractRe
 export function resolveParserLang(filePath: string): "ts" | "tsx" | "jsx" | "js" | "dts" {
   const fromYuku = yukuLangFromPath(filePath);
   if (fromYuku) return fromYuku as "ts" | "tsx" | "jsx" | "js" | "dts";
+  const lower = filePath.toLowerCase();
   // Fallback for framework extensions not known to yuku-parser
-  if (filePath.endsWith(".vue")) return "ts";
-  if (filePath.endsWith(".svelte")) return "ts";
-  if (filePath.endsWith(".astro")) return "ts";
+  if (lower.endsWith(".vue") || lower.endsWith(".svelte") || lower.endsWith(".astro")) {
+    return "ts";
+  }
   return "tsx"; // safe catch-all
 }
 import type {
@@ -1493,8 +1628,12 @@ function extractAstModule(
         if (
           parent.type === "ExportSpecifier" &&
           (parent.local === node || parent.exported === node)
-        )
+        ) {
+          if (parent.local === node && typeof node.name === "string") {
+            exportedLocals.add(node.name);
+          }
           isRef = false;
+        }
         if (parent.type === "ExportDefaultDeclaration" && parent.declaration === node)
           isRef = false;
         if (
@@ -2461,10 +2600,17 @@ export function parseModule(
     // -----------------------------------------------------------------------
     let textToParse = sourceText;
     let parserLang: "ts" | "tsx" | "jsx" | "js" | "dts";
+    let sfcExtracted: SfcExtractResult | undefined;
 
     if (isSfcPath(file)) {
       const extracted = extractSfcScript(sourceText, file);
-      if (!extracted.hasScript && !extracted.scriptContent && extracted.templateTags.length === 0) {
+      sfcExtracted = extracted;
+      if (
+        !extracted.hasScript &&
+        !extracted.scriptContent &&
+        extracted.templateTags.length === 0 &&
+        !(extracted.scriptSrcs && extracted.scriptSrcs.length > 0)
+      ) {
         const emptyAst = {
           type: "File",
           program: { type: "Program", body: [], sourceType: "module" },
@@ -2549,20 +2695,27 @@ export function parseModule(
     mod.parserBackend = getParserBackend() ?? "regex";
 
     // ── SFC post-processing ─────────────────────────────────────────────────
-    if (isSfcPath(file)) {
-      const extracted = extractSfcScript(sourceText, file);
+    if (sfcExtracted) {
+      // 1. Add Vue 2/3 external `<script src="...">` edges
+      for (const scriptSrc of sfcExtracted.scriptSrcs ?? []) {
+        addEdge(mod.edges, file, scriptSrc, "import", {
+          type: "ScriptSrc",
+          start: 0,
+          end: 0,
+        } as any);
+      }
 
-      // 1. Add template dependencies as edges
-      for (const tag of extracted.templateTags) {
+      // 2. Add template component dependencies as local relative edges
+      //    (avoiding bogus bare package edges that trigger false missing-dependency warnings)
+      for (const tag of sfcExtracted.templateTags) {
         addEdge(mod.edges, file, `./${tag}`, "import", {
           type: "TemplateTag",
           start: 0,
           end: 0,
         } as any);
-        addEdge(mod.edges, file, tag, "import", { type: "TemplateTag", start: 0, end: 0 } as any);
       }
 
-      // 2. Ensure SFC files have a default export
+      // 3. Ensure SFC files have a default export
       if (!mod.exports.some((e) => e.exportedAs === "default")) {
         addExport(
           mod.exports,

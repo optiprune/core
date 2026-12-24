@@ -173,11 +173,17 @@ async function resolveOptions(options: AnalyzerOptions): Promise<ResolvedOptions
   const fileConfig = await loadConfig(rootDir);
 
   // CLI / programmatic options always win over file config.
-  // We spread fileConfig first, then options so that explicit CLI flags
-  // override whatever was read from the config file.
-  const merged = mergeConfig(DEFAULT_CONFIG, {
+  // Strip explicit `undefined` keys so they cannot clobber fileConfig values,
+  // and chain mergeConfig so nested objects (layers/rules/plugins) merge cleanly.
+  const definedOptions = Object.fromEntries(
+    Object.entries(options).filter(([, value]) => value !== undefined),
+  ) as Partial<import("./types.js").Config>;
+  const withFileConfig = mergeConfig(DEFAULT_CONFIG, {
     ...fileConfig,
-    ...options,
+    rootDir,
+  } as import("./types.js").Config);
+  const merged = mergeConfig(withFileConfig, {
+    ...definedOptions,
     rootDir,
   } as import("./types.js").Config);
 
@@ -212,8 +218,11 @@ async function resolveOptions(options: AnalyzerOptions): Promise<ResolvedOptions
 }
 /** Rebase a package-local path or glob so root-level discovery can match it. */
 function rebaseWorkspacePattern(rootDir: string, packageRoot: string, pattern: string): string {
-  const absolutePattern = path.isAbsolute(pattern) ? pattern : path.resolve(packageRoot, pattern);
-  return path.relative(rootDir, absolutePattern).replace(/\\/g, "/");
+  const negated = pattern.startsWith("!");
+  const raw = negated ? pattern.slice(1) : pattern;
+  const absolutePattern = path.isAbsolute(raw) ? raw : path.resolve(packageRoot, raw);
+  const rebased = path.relative(rootDir, absolutePattern).replace(/\\/g, "/");
+  return negated ? `!${rebased}` : rebased;
 }
 
 /**
@@ -311,8 +320,13 @@ export function propagatePluginReachability(
     pluginSeeds,
     context.options.ignoreUnknownImport,
   );
-  for (const r of newReachability.reachable) context.reachable.add(r);
-  for (const mr of newReachability.maybeReachable) context.maybeReachable.add(mr);
+  for (const r of newReachability.reachable) {
+    context.reachable.add(r);
+    context.maybeReachable.delete(r);
+  }
+  for (const mr of newReachability.maybeReachable) {
+    if (!context.reachable.has(mr)) context.maybeReachable.add(mr);
+  }
   context.hasReachableUnknownDynamicBoundary ||= newReachability.hasReachableUnknownDynamicBoundary;
   calculateComponentReachability(context.components, context.reachable, context.maybeReachable);
 }
@@ -799,11 +813,21 @@ export async function analyze(options: AnalyzerOptions): Promise<AnalysisReport>
   // ── PLUGIN LIFECYCLE SYNC ────────────────────────────────────────────────
   // 1. Transfer marks from earlyContext (onProjectInit effects) to the final context
   for (const r of earlyContext.reachable) context.reachable.add(r);
+  for (const mr of earlyContext.maybeReachable) {
+    if (!context.reachable.has(mr)) context.maybeReachable.add(mr);
+  }
   for (const e of earlyContext.entryPoints) {
     context.entryPoints.add(e);
     entryPoints.add(e);
   }
   for (const r of earlyContext.runtimeUsedFiles ?? []) context.runtimeUsedFiles?.add(r);
+  for (const m of earlyContext.semanticConfigMembers ?? []) context.semanticConfigMembers?.add(m);
+  for (const m of earlyContext.runtimeUsedMembers ?? []) context.runtimeUsedMembers?.add(m);
+  for (const m of earlyContext.usedMembers ?? []) context.usedMembers?.add(m);
+  for (const [key, conf] of earlyContext.usedExportConfidence ?? []) {
+    if (!context.usedExportConfidence.has(key)) context.usedExportConfidence.set(key, conf);
+  }
+  context.hasReachableUnknownDynamicBoundary ||= earlyContext.hasReachableUnknownDynamicBoundary;
   for (const p of earlyContext.usedPackages) context.usedPackages.add(p);
   for (const e of earlyContext.usedExports) context.usedExports.add(e);
   for (const pl of earlyContext.enabledPlugins) context.enabledPlugins.add(pl);

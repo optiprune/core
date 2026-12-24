@@ -3,11 +3,12 @@ import { analyzeLayer6 } from "../../src/layer6.js";
 import { AnalysisContext, ResolvedOptions } from "../../src/types.js";
 import { DEFAULT_CONFIG } from "../../src/config-loader.js";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "pathe";
 
 describe("Layer 6: Enhanced Dependency Auditing", () => {
   const mockOptions: ResolvedOptions = {
-    rootDir: "/tmp/layer6-test",
+    rootDir: path.join(os.tmpdir(), "layer6-test"),
     entry: [],
     extensions: [".ts"],
     ignore: [],
@@ -27,7 +28,7 @@ describe("Layer 6: Enhanced Dependency Auditing", () => {
   };
 
   it("retains only non-optional peers of a package that a plugin has actually marked as used", async () => {
-    const rootDir = await fs.mkdtemp("/tmp/optiprune-required-peers-");
+    const rootDir = await fs.mkdtemp(path.join(os.tmpdir(), "optiprune-required-peers-"));
     try {
       await fs.writeFile(
         path.join(rootDir, "package.json"),
